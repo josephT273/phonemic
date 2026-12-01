@@ -93,11 +93,11 @@ impl AudioDecoder {
                 Ok(out)
             }
             AudioCodec::Pcm16 => {
-                if packet.len() % 2 != 0 {
+                if !packet.len().is_multiple_of(2) {
                     return Err(CodecError::InvalidPcmFrame(packet.len()));
                 }
                 let mut out = Vec::with_capacity(packet.len() / 2);
-                for chunk in packet.chunks_exact(2) {
+                for chunk in packet.as_chunks::<2>().0 {
                     let s = i16::from_le_bytes([chunk[0], chunk[1]]);
                     out.push(s as f32 / 32768.0);
                 }
@@ -117,9 +117,10 @@ impl AudioDecoder {
                 out.truncate(decoded * self.channels as usize);
                 Ok(out)
             }
-            AudioCodec::Pcm16 => {
-                Ok(vec![0.0f32; frame_samples_per_channel * self.channels as usize])
-            }
+            AudioCodec::Pcm16 => Ok(vec![
+                0.0f32;
+                frame_samples_per_channel * self.channels as usize
+            ]),
         }
     }
 
@@ -138,9 +139,10 @@ impl AudioDecoder {
                 out.truncate(decoded * self.channels as usize);
                 Ok(out)
             }
-            AudioCodec::Pcm16 => {
-                Ok(vec![0.0f32; lost_samples_per_channel * self.channels as usize])
-            }
+            AudioCodec::Pcm16 => Ok(vec![
+                0.0f32;
+                lost_samples_per_channel * self.channels as usize
+            ]),
         }
     }
 }
@@ -200,7 +202,10 @@ impl AudioEncoder {
             }
             AudioCodec::Pcm16 => {
                 let mut out = Vec::with_capacity(pcm.len() * 2);
-                for &s in pcm.iter().take(frame_samples_per_channel * self.channels as usize) {
+                for &s in pcm
+                    .iter()
+                    .take(frame_samples_per_channel * self.channels as usize)
+                {
                     let clamped = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                     out.extend_from_slice(&clamped.to_le_bytes());
                 }
