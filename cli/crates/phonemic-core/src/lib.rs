@@ -818,8 +818,17 @@ async fn run_connection_session(
     conn: &mut TcpFrameTransport,
     mut ctx: SessionContext<'_>,
 ) -> Result<(), CoreError> {
-    let mut session =
-        perform_receiver_handshake(conn, ctx.cfg, ctx.trust_store, ctx.allow_pairing).await?;
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(60),
+        perform_receiver_handshake(conn, ctx.cfg, ctx.trust_store, ctx.allow_pairing),
+    )
+    .await
+    .map_err(|_| {
+        CoreError::Transport(phonemic_transport::TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "handshake timed out",
+        )))
+    })??;
     {
         let mut s = ctx.state.write().await;
         s.active_transport = Some(session.transport);

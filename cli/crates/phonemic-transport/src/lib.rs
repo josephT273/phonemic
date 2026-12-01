@@ -338,21 +338,30 @@ impl TransportManager {
                     available: !usb_ifaces.is_empty(),
                     active_interfaces: usb_ifaces.clone(),
                     priority_rank: (idx + 1) as u8,
-                    notes: "USB networking (RNDIS/CDC-NCM/USB-C tethering); no ADB required by default".to_string(),
+                    notes:
+                        "USB networking (RNDIS/CDC-NCM/USB-C tethering); no ADB required by default"
+                            .to_string(),
                 },
                 TransportKind::Wifi => TransportCapability {
                     kind,
                     available: true, // Local IPv4/IPv6 socket stack is always inspectable
                     active_interfaces: wifi_ifaces.clone(),
                     priority_rank: (idx + 1) as u8,
-                    notes: "Local LAN / mobile hotspot TCP+UDP encrypted PHM1 transport".to_string(),
+                    notes: "Local LAN / mobile hotspot TCP+UDP encrypted PHM1 transport"
+                        .to_string(),
                 },
                 TransportKind::Bluetooth => TransportCapability {
                     kind,
-                    available: self.bluetooth_enabled && !bt_ifaces.is_empty(),
+                    available: false,
                     active_interfaces: bt_ifaces.clone(),
                     priority_rank: (idx + 1) as u8,
-                    notes: "Custom RFCOMM SPP data transport only (not HFP/HSP telephony audio); higher jitter and ~1-2 Mbps ceiling".to_string(),
+                    notes: if !self.bluetooth_enabled {
+                        "Unsupported: Bluetooth disabled in config and desktop RFCOMM SPP listener is not implemented".to_string()
+                    } else if bt_ifaces.is_empty() {
+                        "Unsupported: no Bluetooth adapter detected and desktop RFCOMM SPP listener is not implemented".to_string()
+                    } else {
+                        "Unsupported: desktop RFCOMM SPP listener is not implemented yet (HFP/A2DP cannot expose a virtual mic); use USB or Wi-Fi".to_string()
+                    },
                 },
             };
             caps.push(cap);
@@ -454,6 +463,13 @@ mod tests {
 
         mgr.set_manual_override(Some(TransportKind::Bluetooth));
         assert_eq!(mgr.manual_override(), Some(TransportKind::Bluetooth));
+        let bt_cap = mgr
+            .probe_capabilities()
+            .into_iter()
+            .find(|c| c.kind == TransportKind::Bluetooth)
+            .unwrap();
+        assert!(!bt_cap.available);
+        assert!(bt_cap.notes.contains("Unsupported"));
     }
 
     #[test]

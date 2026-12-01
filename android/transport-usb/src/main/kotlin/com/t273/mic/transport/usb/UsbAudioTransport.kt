@@ -127,7 +127,9 @@ class UsbAudioTransport(
   override suspend fun startDiscovery() {
     registerReceiverIfNeeded()
     refreshCapability()
-    scanEndpoints()
+    withContext(Dispatchers.IO) {
+      scanEndpoints()
+    }
   }
 
   override suspend fun stopDiscovery() {
@@ -173,12 +175,35 @@ class UsbAudioTransport(
           name = "USB Host (${net.interfaceName})",
           transportType = TransportType.USB,
           host = net.peerCandidateIp,
-          port = ReceiverEndpoint.DEFAULT_PORT,
+          port = com.t273.mic.protocol.PhoneMicProtocol.DEFAULT_PORT,
+          lastSeenEpochMs = System.currentTimeMillis(),
+        )
+      )
+    }
+    if (isLoopbackReceiverReachable(com.t273.mic.protocol.PhoneMicProtocol.DEFAULT_PORT)) {
+      found.add(
+        ReceiverEndpoint(
+          id = "usb:adb:127.0.0.1:${com.t273.mic.protocol.PhoneMicProtocol.DEFAULT_PORT}",
+          name = "USB Host (ADB Tunnel)",
+          transportType = TransportType.USB,
+          host = "127.0.0.1",
+          port = com.t273.mic.protocol.PhoneMicProtocol.DEFAULT_PORT,
           lastSeenEpochMs = System.currentTimeMillis(),
         )
       )
     }
     _discoveredEndpoints.value = found
+  }
+
+  private fun isLoopbackReceiverReachable(port: Int): Boolean {
+    return try {
+      Socket().use { sock ->
+        sock.connect(InetSocketAddress("127.0.0.1", port), 250)
+        true
+      }
+    } catch (_: Exception) {
+      false
+    }
   }
 
   override suspend fun connect(endpoint: ReceiverEndpoint): TransportSession =

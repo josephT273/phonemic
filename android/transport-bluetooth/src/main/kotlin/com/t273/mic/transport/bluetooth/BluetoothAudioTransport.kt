@@ -85,17 +85,17 @@ class BluetoothAudioTransport(
         btAdapter == null -> TransportSupportStatus.HARDWARE_UNAVAILABLE
         !hasBluetoothConnectPermission() -> TransportSupportStatus.PERMISSION_REQUIRED
         !btAdapter.isEnabled -> TransportSupportStatus.DISCONNECTED
-        else -> TransportSupportStatus.AVAILABLE
+        else -> TransportSupportStatus.UNSUPPORTED_CONFIGURATION
       }
     val summary =
       when (status) {
         TransportSupportStatus.HARDWARE_UNAVAILABLE -> "Bluetooth hardware not present"
         TransportSupportStatus.PERMISSION_REQUIRED ->
-          "Bluetooth permission needed to list bonded desktop receivers"
+          "Bluetooth permission needed to inspect bonded devices"
         TransportSupportStatus.DISCONNECTED -> "Bluetooth is turned off"
-        TransportSupportStatus.AVAILABLE ->
-          "Bluetooth Classic RFCOMM/SPP ready for paired desktop receivers"
-        TransportSupportStatus.UNSUPPORTED_CONFIGURATION -> "Bluetooth profile unsupported"
+        TransportSupportStatus.AVAILABLE,
+        TransportSupportStatus.UNSUPPORTED_CONFIGURATION ->
+          "Desktop RFCOMM SPP listener not yet implemented; use USB or Wi-Fi"
       }
     return TransportCapability(
       type = TransportType.BLUETOOTH,
