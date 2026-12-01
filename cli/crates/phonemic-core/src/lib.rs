@@ -173,6 +173,21 @@ pub async fn perform_receiver_handshake<T: TransportConnection>(
     trust_store: Arc<Mutex<TrustStore>>,
     allow_pairing: bool,
 ) -> Result<AuthenticatedSession, CoreError> {
+    perform_receiver_handshake_with_confirm(conn, cfg, trust_store, allow_pairing, |_| true).await
+}
+
+/// Server-side handshake with explicit desktop-side SAS confirmation callback.
+pub async fn perform_receiver_handshake_with_confirm<T, F>(
+    conn: &mut T,
+    cfg: &PhoneMicConfig,
+    trust_store: Arc<Mutex<TrustStore>>,
+    allow_pairing: bool,
+    confirm_sas: F,
+) -> Result<AuthenticatedSession, CoreError>
+where
+    T: TransportConnection,
+    F: FnOnce(&str) -> bool,
+{
     let mut seq = 1u64;
     let first = conn.recv_frame().await?;
     let ControlMessage::ClientHello(hello) = decode_control_frame(&first, None)? else {
@@ -235,11 +250,17 @@ pub async fn perform_receiver_handshake<T: TransportConnection>(
     // Pairing if not yet trusted
     let peer_pubkey_hex = if already_paired {
         let store = trust_store.lock().await;
-        store
+        let trusted = store
             .get(&hello.device_id)
             .ok_or(SecurityError::UntrustedDevice(hello.device_id))?
             .identity_pubkey_hex
-            .clone()
+            .clone();
+        if hello.identity_pubkey_hex != trusted {
+            return Err(CoreError::HandshakeRejected(
+                "identity_pubkey_hex mismatch for paired device".into(),
+            ));
+        }
+        trusted
     } else {
         if !allow_pairing {
             let reject = ControlMessage::PairReject(PairReject {
@@ -254,6 +275,17 @@ pub async fn perform_receiver_handshake<T: TransportConnection>(
         let ControlMessage::PairRequest(req) = decode_control_frame(&req_frame, None)? else {
             return Err(CoreError::HandshakeRejected("expected PairRequest".into()));
         };
+        if req.device_id != hello.device_id
+            || req.identity_pubkey_hex != hello.identity_pubkey_hex
+        {
+            let reject = ControlMessage::PairReject(PairReject {
+                reason: "pairing identity does not match ClientHello".into(),
+            });
+            let _ = conn.send_frame(&build_control_frame(&reject, seq, None)?).await;
+            return Err(CoreError::HandshakeRejected(
+                "PairRequest identity mismatch with ClientHello".into(),
+            ));
+        }
         let sign_payload = format!("{}:{}:{}", req.device_id, req.device_name, server_nonce_hex);
         verify_signature_hex(
             &req.identity_pubkey_hex,
@@ -276,7 +308,19 @@ pub async fn perform_receiver_handshake<T: TransportConnection>(
         else {
             return Err(CoreError::HandshakeRejected("expected PairConfirm".into()));
         };
-        if !confirm.user_confirmed || confirm.challenge_nonce_hex != challenge_nonce {
+        if confirm.device_id != hello.device_id {
+            let reject = ControlMessage::PairReject(PairReject {
+                reason: "device_id mismatch in PairConfirm".into(),
+            });
+            let _ = conn.send_frame(&build_control_frame(&reject, seq, None)?).await;
+            return Err(CoreError::HandshakeRejected(
+                "PairConfirm device_id mismatch".into(),
+            ));
+        }
+        if !confirm.user_confirmed
+            || confirm.challenge_nonce_hex != challenge_nonce
+            || !confirm_sas(&sas_code)
+        {
             let reject = ControlMessage::PairReject(PairReject {
                 reason: "pairing confirmation declined or nonce mismatch".into(),
             });

@@ -10,7 +10,7 @@ use phonemic_codec::AudioEncoder;
 use phonemic_config::{AppPaths, PhoneMicConfig};
 use phonemic_core::{
     build_encrypted_audio_frame, decode_encrypted_audio_frame, perform_receiver_handshake,
-    perform_sender_handshake,
+    perform_receiver_handshake_with_confirm, perform_sender_handshake,
 };
 use phonemic_diagnostics::{collect_diagnostics, run_audio_pipeline_self_test};
 use phonemic_protocol::{AudioCodec, AudioFormatSpec, AudioPacket, TransportKind};
@@ -157,5 +157,46 @@ fn diagnostics_and_audio_self_test_succeed() {
     let mut engine = AudioEngine::new(AudioEngineConfig::default()).unwrap();
     assert_eq!(engine.pull_output_frame().unwrap().len(), 960);
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn rejects_pairing_when_desktop_sas_confirmation_declines() {
+    let tmp = std::env::temp_dir().join(format!("phonemic_int_sas_reject_{}", Uuid::new_v4()));
+    let paths = AppPaths::from_root(&tmp);
+    let cfg = PhoneMicConfig::default();
+    let store = Arc::new(Mutex::new(
+        TrustStore::load_or_init(&paths.trust_store_file).unwrap(),
+    ));
+
+    let listener = ReceiverListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        perform_receiver_handshake_with_confirm(&mut conn, &cfg, store, true, |_| false).await
+    });
+
+    let mut client = TcpFrameTransport::connect(TransportKind::Wifi, addr)
+        .await
+        .unwrap();
+    let kp = IdentityKeyPair::generate();
+    let cli_res = perform_sender_handshake(
+        &mut client,
+        Uuid::new_v4(),
+        "Pixel-SAS-Reject",
+        &kp,
+        SessionNegotiateFallback::default_negotiate(),
+    )
+    .await;
+
+    assert!(cli_res.is_err());
+    let srv_res = srv.await.unwrap();
+    assert!(matches!(
+        srv_res,
+        Err(phonemic_core::CoreError::HandshakeRejected(_))
+    ));
     let _ = fs::remove_dir_all(&tmp);
 }

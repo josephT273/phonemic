@@ -222,24 +222,12 @@ impl ReplayWindow {
         }
     }
 
-    pub fn check_and_accept(&mut self, seq: u64) -> Result<(), SecurityError> {
+    /// Check whether `seq` is acceptable without mutating replay-window state.
+    pub fn check(&self, seq: u64) -> Result<(), SecurityError> {
         if !self.initialized {
-            self.initialized = true;
-            self.highest_seq = seq;
-            self.bitmap = 1;
             return Ok(());
         }
-
-        if seq > self.highest_seq {
-            let shift = seq - self.highest_seq;
-            if shift >= 128 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
-            self.highest_seq = seq;
-            Ok(())
-        } else {
+        if seq <= self.highest_seq {
             let diff = self.highest_seq - seq;
             if diff >= 128 {
                 return Err(SecurityError::StaleSequence {
@@ -251,9 +239,38 @@ impl ReplayWindow {
             if (self.bitmap & mask) != 0 {
                 return Err(SecurityError::ReplayDetected(seq));
             }
-            self.bitmap |= mask;
-            Ok(())
         }
+        Ok(())
+    }
+
+    /// Record `seq` as accepted after authentication succeeds.
+    pub fn accept(&mut self, seq: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.bitmap = 1;
+            return;
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            if shift >= 128 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.highest_seq = seq;
+        } else {
+            let diff = self.highest_seq - seq;
+            if diff < 128 {
+                self.bitmap |= 1u128 << diff;
+            }
+        }
+    }
+
+    pub fn check_and_accept(&mut self, seq: u64) -> Result<(), SecurityError> {
+        self.check(seq)?;
+        self.accept(seq);
+        Ok(())
     }
 }
 
@@ -324,10 +341,11 @@ impl SessionCipher {
         aad: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, SecurityError> {
-        self.replay_window.check_and_accept(sequence)?;
+        self.replay_window.check(sequence)?;
         let nonce_bytes = Self::make_nonce(self.rx_direction_tag, sequence);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        self.rx
+        let plaintext = self
+            .rx
             .decrypt(
                 nonce,
                 Payload {
@@ -335,7 +353,9 @@ impl SessionCipher {
                     aad,
                 },
             )
-            .map_err(|_| SecurityError::AeadFailed)
+            .map_err(|_| SecurityError::AeadFailed)?;
+        self.replay_window.accept(sequence);
+        Ok(plaintext)
     }
 }
 
@@ -404,12 +424,25 @@ impl TrustStore {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(&self.data)?;
-        fs::write(&self.path, json)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&self.path, perms)?;
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let tmp_path = self.path.with_extension("json.tmp");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&tmp_path, &self.path)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&self.path, json)?;
         }
         Ok(())
     }
@@ -524,5 +557,48 @@ mod tests {
             verify_signature_hex(&kp.public_key_hex(), b"tampered", &sig),
             Err(SecurityError::InvalidSignature)
         ));
+    }
+
+    #[test]
+    fn forged_packet_does_not_mutate_replay_window() {
+        let client_eph = EphemeralExchange::new();
+        let server_eph = EphemeralExchange::new();
+        let c_pub = client_eph.public_hex();
+        let s_pub = server_eph.public_hex();
+        let c_nonce = random_bytes_32();
+        let s_nonce = random_bytes_32();
+
+        let c_keys = client_eph.complete(&s_pub, &c_nonce, &s_nonce, false).unwrap();
+        let s_keys = server_eph.complete(&c_pub, &c_nonce, &s_nonce, true).unwrap();
+        let c_cipher = SessionCipher::new(&c_keys, false);
+        let mut s_cipher = SessionCipher::new(&s_keys, true);
+
+        let aad = b"PHM1-header-aad";
+        let ct1 = c_cipher.encrypt(1, aad, b"legit-1").unwrap();
+        assert_eq!(s_cipher.decrypt(1, aad, &ct1).unwrap(), b"legit-1");
+
+        // Attacker injects forged packet with huge sequence number and invalid ciphertext.
+        let forged_ct = vec![0xAA; 32];
+        assert!(matches!(
+            s_cipher.decrypt(1_000_000, aad, &forged_ct),
+            Err(SecurityError::AeadFailed)
+        ));
+
+        // Legitimate packet with sequence 2 must still be accepted (window not shifted!).
+        let ct2 = c_cipher.encrypt(2, aad, b"legit-2").unwrap();
+        assert_eq!(s_cipher.decrypt(2, aad, &ct2).unwrap(), b"legit-2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_store_created_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("phonemic_sec05_{}", Uuid::new_v4()));
+        let path = tmp.join("trust_store.json");
+        let store = TrustStore::load_or_init(&path).unwrap();
+        store.save().unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
