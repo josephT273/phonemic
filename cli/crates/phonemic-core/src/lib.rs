@@ -7,8 +7,8 @@ use phonemic_config::{AppPaths, PhoneMicConfig};
 use phonemic_discovery::run_discovery_responder;
 use phonemic_platform_linux::LinuxVirtualMic;
 use phonemic_protocol::{
-    AudioPacket, AuthChallenge, AuthResponse, ClientHello, ControlMessage, DiscoveryResponse,
-    DisconnectNotice, ErrorReport, FrameHeader, HeartbeatAck, MessageType, MuteState,
+    AudioPacket, AuthChallenge, AuthResponse, ClientHello, ControlMessage, DisconnectNotice,
+    DiscoveryResponse, ErrorReport, FrameHeader, HeartbeatAck, MessageType, MuteState,
     PairChallenge, PairConfirm, PairReject, PairRequest, ProtocolError, ProtocolVersion,
     ServerHello, SessionAccept, SessionNegotiate, TransportAck, TransportKind, WireFrame,
     ANDROID_APP_ID, FLAG_AUDIO, FLAG_CONTROL, FLAG_ENCRYPTED,
@@ -143,7 +143,9 @@ pub fn decode_control_frame(
     let is_enc = (frame.header.flags & FLAG_ENCRYPTED) != 0;
     if is_enc {
         let c = cipher.ok_or_else(|| {
-            CoreError::HandshakeRejected("received encrypted frame before session established".into())
+            CoreError::HandshakeRejected(
+                "received encrypted frame before session established".into(),
+            )
         })?;
         let aad = frame.header.to_aad();
         let pt = c.decrypt(frame.header.sequence, &aad, &frame.payload)?;
@@ -200,7 +202,10 @@ where
             hello.app_id
         )));
     }
-    if !hello.version.is_compatible_with(&ProtocolVersion::default()) {
+    if !hello
+        .version
+        .is_compatible_with(&ProtocolVersion::default())
+    {
         return Err(CoreError::Protocol(ProtocolError::UnsupportedVersion {
             major: hello.version.major,
             minor: hello.version.minor,
@@ -266,7 +271,9 @@ where
             let reject = ControlMessage::PairReject(PairReject {
                 reason: "receiver is not in pairing mode; run `phonemic pair`".into(),
             });
-            let _ = conn.send_frame(&build_control_frame(&reject, seq, None)?).await;
+            let _ = conn
+                .send_frame(&build_control_frame(&reject, seq, None)?)
+                .await;
             return Err(CoreError::Security(SecurityError::UntrustedDevice(
                 hello.device_id,
             )));
@@ -275,13 +282,14 @@ where
         let ControlMessage::PairRequest(req) = decode_control_frame(&req_frame, None)? else {
             return Err(CoreError::HandshakeRejected("expected PairRequest".into()));
         };
-        if req.device_id != hello.device_id
-            || req.identity_pubkey_hex != hello.identity_pubkey_hex
+        if req.device_id != hello.device_id || req.identity_pubkey_hex != hello.identity_pubkey_hex
         {
             let reject = ControlMessage::PairReject(PairReject {
                 reason: "pairing identity does not match ClientHello".into(),
             });
-            let _ = conn.send_frame(&build_control_frame(&reject, seq, None)?).await;
+            let _ = conn
+                .send_frame(&build_control_frame(&reject, seq, None)?)
+                .await;
             return Err(CoreError::HandshakeRejected(
                 "PairRequest identity mismatch with ClientHello".into(),
             ));
@@ -312,7 +320,9 @@ where
             let reject = ControlMessage::PairReject(PairReject {
                 reason: "device_id mismatch in PairConfirm".into(),
             });
-            let _ = conn.send_frame(&build_control_frame(&reject, seq, None)?).await;
+            let _ = conn
+                .send_frame(&build_control_frame(&reject, seq, None)?)
+                .await;
             return Err(CoreError::HandshakeRejected(
                 "PairConfirm device_id mismatch".into(),
             ));
@@ -324,7 +334,9 @@ where
             let reject = ControlMessage::PairReject(PairReject {
                 reason: "pairing confirmation declined or nonce mismatch".into(),
             });
-            let _ = conn.send_frame(&build_control_frame(&reject, seq, None)?).await;
+            let _ = conn
+                .send_frame(&build_control_frame(&reject, seq, None)?)
+                .await;
             return Err(CoreError::HandshakeRejected("pairing rejected".into()));
         }
         verify_signature_hex(
@@ -357,8 +369,7 @@ where
     seq += 1;
 
     let auth_resp_frame = conn.recv_frame().await?;
-    let ControlMessage::AuthResponse(auth_resp) =
-        decode_control_frame(&auth_resp_frame, None)?
+    let ControlMessage::AuthResponse(auth_resp) = decode_control_frame(&auth_resp_frame, None)?
     else {
         return Err(CoreError::HandshakeRejected("expected AuthResponse".into()));
     };
@@ -437,7 +448,12 @@ pub async fn perform_sender_handshake<T: TransportConnection>(
     };
     let server_nonce = hex::decode(&sh.server_nonce_hex)
         .map_err(|e| CoreError::Security(SecurityError::InvalidHex(e)))?;
-    let keys = eph.complete(&sh.ephemeral_x25519_hex, &client_nonce, &server_nonce, false)?;
+    let keys = eph.complete(
+        &sh.ephemeral_x25519_hex,
+        &client_nonce,
+        &server_nonce,
+        false,
+    )?;
 
     if !sh.paired {
         let sign_payload = format!("{}:{}:{}", device_id, device_name, sh.server_nonce_hex);
@@ -453,7 +469,9 @@ pub async fn perform_sender_handshake<T: TransportConnection>(
 
         let pc_frame = conn.recv_frame().await?;
         let ControlMessage::PairChallenge(pc) = decode_control_frame(&pc_frame, None)? else {
-            return Err(CoreError::HandshakeRejected("expected PairChallenge".into()));
+            return Err(CoreError::HandshakeRejected(
+                "expected PairChallenge".into(),
+            ));
         };
         let confirm = ControlMessage::PairConfirm(PairConfirm {
             device_id,
@@ -468,7 +486,9 @@ pub async fn perform_sender_handshake<T: TransportConnection>(
 
     let ac_frame = conn.recv_frame().await?;
     let ControlMessage::AuthChallenge(ac) = decode_control_frame(&ac_frame, None)? else {
-        return Err(CoreError::HandshakeRejected("expected AuthChallenge".into()));
+        return Err(CoreError::HandshakeRejected(
+            "expected AuthChallenge".into(),
+        ));
     };
     let auth_msg = format!("{}:{}", ac.challenge_nonce_hex, sh.server_nonce_hex);
     let auth_resp = ControlMessage::AuthResponse(AuthResponse {
@@ -487,7 +507,9 @@ pub async fn perform_sender_handshake<T: TransportConnection>(
     let sa_frame = conn.recv_frame().await?;
     let ControlMessage::SessionAccept(_) = decode_control_frame(&sa_frame, Some(&mut cipher))?
     else {
-        return Err(CoreError::HandshakeRejected("expected SessionAccept".into()));
+        return Err(CoreError::HandshakeRejected(
+            "expected SessionAccept".into(),
+        ));
     };
 
     Ok(cipher)
@@ -575,7 +597,10 @@ impl PlatformVirtualMicSink {
     fn note(&self) -> String {
         match self {
             PlatformVirtualMicSink::Linux(m) => {
-                format!("Active PipeWire-Pulse/PulseAudio source '{}'", m.source_name)
+                format!(
+                    "Active PipeWire-Pulse/PulseAudio source '{}'",
+                    m.source_name
+                )
             }
             PlatformVirtualMicSink::Unavailable { reason } => reason.clone(),
         }
@@ -598,6 +623,12 @@ impl PlatformVirtualMicSink {
             let _ = mic.set_system_volume(volume);
         }
     }
+
+    fn shutdown(&mut self) {
+        if let PlatformVirtualMicSink::Linux(mic) = self {
+            mic.shutdown();
+        }
+    }
 }
 
 /// Run the background PhoneMic receiver daemon until stopped.
@@ -606,10 +637,13 @@ pub async fn run_receiver_daemon(
     paths: AppPaths,
     allow_pairing: bool,
 ) -> Result<(), CoreError> {
-    let trust_store = Arc::new(Mutex::new(TrustStore::load_or_init(&paths.trust_store_file)?));
-    let listen_addr: SocketAddr = format!("{}:{}", cfg.network.listen_host, cfg.network.listen_port)
-        .parse()
-        .unwrap_or_else(|_| default_wifi_bind_addr(cfg.network.listen_port));
+    let trust_store = Arc::new(Mutex::new(TrustStore::load_or_init(
+        &paths.trust_store_file,
+    )?));
+    let listen_addr: SocketAddr =
+        format!("{}:{}", cfg.network.listen_host, cfg.network.listen_port)
+            .parse()
+            .unwrap_or_else(|_| default_wifi_bind_addr(cfg.network.listen_port));
     let listener = ReceiverListener::bind(listen_addr).await?;
     let actual_listen = listener.local_addr()?;
 
@@ -655,6 +689,7 @@ pub async fn run_receiver_daemon(
     persist_state(&paths, &*state.read().await);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (disconnect_tx, _) = watch::channel(false);
 
     // Discovery responder task
     let discovery_resp = {
@@ -682,6 +717,7 @@ pub async fn run_receiver_daemon(
     let ctrl_engine = engine.clone();
     let ctrl_sink = sink.clone();
     let ctrl_shutdown_tx = shutdown_tx.clone();
+    let ctrl_disconnect_tx = disconnect_tx.clone();
     let mut ctrl_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
         loop {
@@ -697,8 +733,9 @@ pub async fn run_receiver_daemon(
                         let eng = ctrl_engine.clone();
                         let sk = ctrl_sink.clone();
                         let sd = ctrl_shutdown_tx.clone();
+                        let dc = ctrl_disconnect_tx.clone();
                         tokio::spawn(async move {
-                            handle_control_client(stream, st, eng, sk, sd).await;
+                            handle_control_client(stream, st, eng, sk, sd, dc).await;
                         });
                     }
                 }
@@ -721,17 +758,19 @@ pub async fn run_receiver_daemon(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((mut conn, _peer)) => {
-                        let res = run_connection_session(
-                            &mut conn,
-                            &cfg,
-                            trust_store.clone(),
-                            engine.clone(),
-                            sink.clone(),
-                            state.clone(),
-                            &paths,
+                        let _ = disconnect_tx.send(false);
+                        let ctx = SessionContext {
+                            cfg: &cfg,
+                            trust_store: trust_store.clone(),
+                            engine: engine.clone(),
+                            sink: sink.clone(),
+                            state: state.clone(),
+                            paths: &paths,
                             allow_pairing,
-                            shutdown_rx.clone(),
-                        ).await;
+                            shutdown_rx: shutdown_rx.clone(),
+                            disconnect_rx: disconnect_tx.subscribe(),
+                        };
+                        let res = run_connection_session(&mut conn, ctx).await;
                         if let Err(err) = res {
                             tracing::warn!(error = %err, "session ended");
                         }
@@ -753,6 +792,7 @@ pub async fn run_receiver_daemon(
         }
     }
 
+    sink.lock().await.shutdown();
     {
         let mut s = state.write().await;
         s.running = false;
@@ -762,34 +802,40 @@ pub async fn run_receiver_daemon(
     Ok(())
 }
 
-async fn run_connection_session(
-    conn: &mut TcpFrameTransport,
-    cfg: &PhoneMicConfig,
+struct SessionContext<'a> {
+    cfg: &'a PhoneMicConfig,
     trust_store: Arc<Mutex<TrustStore>>,
     engine: Arc<Mutex<AudioEngine>>,
     sink: Arc<Mutex<PlatformVirtualMicSink>>,
     state: Arc<RwLock<RuntimeState>>,
-    paths: &AppPaths,
+    paths: &'a AppPaths,
     allow_pairing: bool,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    disconnect_rx: watch::Receiver<bool>,
+}
+
+async fn run_connection_session(
+    conn: &mut TcpFrameTransport,
+    mut ctx: SessionContext<'_>,
 ) -> Result<(), CoreError> {
-    let mut session = perform_receiver_handshake(conn, cfg, trust_store, allow_pairing).await?;
+    let mut session =
+        perform_receiver_handshake(conn, ctx.cfg, ctx.trust_store, ctx.allow_pairing).await?;
     {
-        let mut s = state.write().await;
+        let mut s = ctx.state.write().await;
         s.active_transport = Some(session.transport);
         s.connected_device_id = Some(session.peer_device_id);
         s.connected_device_name = Some(session.peer_device_name.clone());
-        persist_state(paths, &s);
+        persist_state(ctx.paths, &s);
     }
 
-    let frame_ms = cfg.audio.frame_duration_ms.max(5) as u64;
+    let frame_ms = ctx.cfg.audio.frame_duration_ms.max(5) as u64;
     let mut tick = tokio::time::interval(Duration::from_millis(frame_ms));
     let mut tx_seq = 100u64;
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            _ = ctx.shutdown_rx.changed() => {
+                if *ctx.shutdown_rx.borrow() {
                     let disc = ControlMessage::Disconnect(DisconnectNotice {
                         reason: "receiver shutting down".into(),
                     });
@@ -797,22 +843,31 @@ async fn run_connection_session(
                     break;
                 }
             }
+            _ = ctx.disconnect_rx.changed() => {
+                if *ctx.disconnect_rx.borrow() {
+                    let disc = ControlMessage::Disconnect(DisconnectNotice {
+                        reason: "disconnected by desktop CLI".into(),
+                    });
+                    let _ = conn.send_frame(&build_control_frame(&disc, tx_seq, Some(&session.cipher))?).await;
+                    break;
+                }
+            }
             _ = tick.tick() => {
-                let pcm = engine.lock().await.pull_output_frame()?;
-                sink.lock().await.write_pcm(&pcm);
-                let snap = engine.lock().await.metrics_snapshot();
-                state.write().await.audio_metrics = Some(snap);
+                let pcm = ctx.engine.lock().await.pull_output_frame()?;
+                ctx.sink.lock().await.write_pcm(&pcm);
+                let snap = ctx.engine.lock().await.metrics_snapshot();
+                ctx.state.write().await.audio_metrics = Some(snap);
             }
             frame_res = conn.recv_frame() => {
                 let frame = frame_res?;
                 match frame.header.msg_type {
                     MessageType::AudioFrame => {
                         let pkt = decode_encrypted_audio_frame(&frame, &mut session.cipher)?;
-                        engine.lock().await.push_packet(pkt);
+                        ctx.engine.lock().await.push_packet(pkt);
                     }
                     MessageType::Heartbeat => {
                         if let ControlMessage::Heartbeat(hb) = decode_control_frame(&frame, Some(&mut session.cipher))? {
-                            let snap = engine.lock().await.metrics_snapshot();
+                            let snap = ctx.engine.lock().await.metrics_snapshot();
                             let ack = ControlMessage::HeartbeatAck(HeartbeatAck {
                                 echoed_sent_at_us: hb.sent_at_us,
                                 receiver_time_us: now_us(),
@@ -827,8 +882,8 @@ async fn run_connection_session(
                         if let ControlMessage::MuteState(MuteState { muted, .. }) =
                             decode_control_frame(&frame, Some(&mut session.cipher))?
                         {
-                            engine.lock().await.set_muted(muted);
-                            sink.lock().await.set_muted(muted);
+                            ctx.engine.lock().await.set_muted(muted);
+                            ctx.sink.lock().await.set_muted(muted);
                         }
                     }
                     MessageType::TransportSwitch => {
@@ -842,7 +897,7 @@ async fn run_connection_session(
                             });
                             conn.send_frame(&build_control_frame(&ack, tx_seq, Some(&session.cipher))?).await?;
                             tx_seq += 1;
-                            state.write().await.active_transport = Some(sw.target_transport);
+                            ctx.state.write().await.active_transport = Some(sw.target_transport);
                         }
                     }
                     MessageType::Disconnect => {
@@ -873,6 +928,7 @@ async fn handle_control_client(
     engine: Arc<Mutex<AudioEngine>>,
     sink: Arc<Mutex<PlatformVirtualMicSink>>,
     shutdown_tx: watch::Sender<bool>,
+    disconnect_tx: watch::Sender<bool>,
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -914,10 +970,11 @@ async fn handle_control_client(
                 }
             }
             Ok(DaemonCommand::Disconnect) => {
+                let _ = disconnect_tx.send(true);
                 engine.lock().await.reset();
                 DaemonReply {
                     ok: true,
-                    message: "active stream reset".into(),
+                    message: "active session disconnected".into(),
                     state: None,
                 }
             }
@@ -956,8 +1013,7 @@ pub async fn send_daemon_command(
         .filter(|s| s.running)
         .ok_or_else(|| CoreError::Control("phonemic daemon is not running".into()))?;
     let mut stream = TcpStream::connect(&st.control_addr).await?;
-    let payload = serde_json::to_string(&cmd)
-        .map_err(|e| CoreError::Control(e.to_string()))?;
+    let payload = serde_json::to_string(&cmd).map_err(|e| CoreError::Control(e.to_string()))?;
     stream.write_all(payload.as_bytes()).await?;
     stream.write_all(b"\n").await?;
 

@@ -81,15 +81,11 @@ enum Commands {
         address: Option<String>,
     },
     /// Connect to a paired Android device at IP:port
-    Connect {
-        address: String,
-    },
+    Connect { address: String },
     /// Disconnect active audio stream
     Disconnect,
     /// Remove a paired device from the trust store
-    Forget {
-        device_id: Uuid,
-    },
+    Forget { device_id: Uuid },
     /// Manage transport priority and selection
     Transport {
         #[command(subcommand)]
@@ -119,7 +115,7 @@ enum Commands {
     /// Internal entry point for background daemon execution
     #[command(hide = true)]
     RunDaemon {
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = false)]
         allow_pairing: bool,
     },
 }
@@ -173,6 +169,64 @@ fn print_output<T: Serialize>(json: bool, value: &T, human: impl FnOnce()) -> Re
     Ok(())
 }
 
+fn finish_with_ok(ok: bool) -> Result<()> {
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn spawn_and_wait_for_daemon(
+    config_dir: Option<&str>,
+    paths: &AppPaths,
+    allow_pairing: bool,
+) -> Result<u32> {
+    if let Some(parent) = paths.log_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let log_out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log_file)?;
+    let log_err = log_out.try_clone()?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    if let Some(dir) = config_dir {
+        cmd.args(["--config-dir", dir]);
+    }
+    cmd.arg("run-daemon");
+    if allow_pairing {
+        cmd.arg("--allow-pairing");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .context("failed to spawn background phonemic daemon")?;
+
+    let pid = child.id();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "phonemic daemon exited prematurely with status {status}; check logs at {}",
+                paths.log_file.display()
+            );
+        }
+        if send_daemon_command(paths, DaemonCommand::Status)
+            .await
+            .is_ok()
+        {
+            return Ok(pid);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for phonemic daemon (PID {pid}) to become ready");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn resolve_paths(config_dir: Option<&str>) -> Result<AppPaths> {
     match config_dir {
         Some(dir) => Ok(AppPaths::from_root(dir)),
@@ -205,39 +259,23 @@ async fn main() -> Result<()> {
                 run_receiver_daemon(cfg, paths, allow_pairing).await?;
             } else {
                 if let Some(st) = read_runtime_state(&paths).filter(|s| s.running) {
-                    let res = SimpleResult {
-                        ok: true,
-                        message: format!("PhoneMic already running (PID {})", st.pid),
-                    };
-                    return print_output(cli.json, &res, || println!("{}", res.message));
+                    if send_daemon_command(&paths, DaemonCommand::Status)
+                        .await
+                        .is_ok()
+                    {
+                        let res = SimpleResult {
+                            ok: true,
+                            message: format!("PhoneMic already running (PID {})", st.pid),
+                        };
+                        return print_output(cli.json, &res, || println!("{}", res.message));
+                    }
                 }
-                if let Some(parent) = paths.log_file.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let log_out = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&paths.log_file)?;
-                let log_err = log_out.try_clone()?;
-                let exe = std::env::current_exe()?;
-                let mut cmd = Command::new(exe);
-                if let Some(dir) = &cli.config_dir {
-                    cmd.args(["--config-dir", dir]);
-                }
-                cmd.arg("run-daemon");
-                if !allow_pairing {
-                    cmd.arg("--allow-pairing=false");
-                }
-                let child = cmd
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(log_out))
-                    .stderr(Stdio::from(log_err))
-                    .spawn()
-                    .context("failed to spawn background phonemic daemon")?;
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                let pid =
+                    spawn_and_wait_for_daemon(cli.config_dir.as_deref(), &paths, allow_pairing)
+                        .await?;
                 let res = SimpleResult {
                     ok: true,
-                    message: format!("PhoneMic daemon started (PID {})", child.id()),
+                    message: format!("PhoneMic daemon started (PID {pid})"),
                 };
                 print_output(cli.json, &res, || println!("{}", res.message))?;
             }
@@ -245,24 +283,15 @@ async fn main() -> Result<()> {
         Commands::Stop => {
             let reply = send_daemon_command(&paths, DaemonCommand::Stop).await?;
             print_output(cli.json, &reply, || println!("{}", reply.message))?;
+            finish_with_ok(reply.ok)?;
         }
         Commands::Restart => {
             let _ = send_daemon_command(&paths, DaemonCommand::Stop).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let exe = std::env::current_exe()?;
-            let mut cmd = Command::new(exe);
-            if let Some(dir) = &cli.config_dir {
-                cmd.args(["--config-dir", dir]);
-            }
-            let child = cmd
-                .arg("run-daemon")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
+            let pid = spawn_and_wait_for_daemon(cli.config_dir.as_deref(), &paths, false).await?;
             let res = SimpleResult {
                 ok: true,
-                message: format!("PhoneMic daemon restarted (PID {})", child.id()),
+                message: format!("PhoneMic daemon restarted (PID {pid})"),
             };
             print_output(cli.json, &res, || println!("{}", res.message))?;
         }
@@ -282,7 +311,10 @@ async fn main() -> Result<()> {
                 ServiceAction::Status => {
                     let st = systemd_service_status();
                     print_output(cli.json, &st, || {
-                        println!("{} [installed={}, active={}, enabled={}]", st.detail, st.installed, st.active, st.enabled)
+                        println!(
+                            "{} [installed={}, active={}, enabled={}]",
+                            st.detail, st.installed, st.active, st.enabled
+                        )
                     })?;
                 }
             },
@@ -294,6 +326,7 @@ async fn main() -> Result<()> {
                     ),
                 };
                 print_output(cli.json, &res, || println!("{}", res.message))?;
+                finish_with_ok(res.ok)?;
             }
         },
         Commands::Discover { timeout_secs } => {
@@ -320,7 +353,10 @@ async fn main() -> Result<()> {
                     println!("No PhoneMic Android devices discovered within {timeout_secs}s.");
                 } else {
                     for d in &found {
-                        println!("{} ({}) @ {} {:?}", d.device_name, d.device_id, d.address, d.transports);
+                        println!(
+                            "{} ({}) @ {} {:?}",
+                            d.device_name, d.device_id, d.address, d.transports
+                        );
                     }
                 }
             })?;
@@ -402,6 +438,7 @@ async fn main() -> Result<()> {
                 },
             };
             print_output(cli.json, &res, || println!("{}", res.message))?;
+            finish_with_ok(res.ok)?;
         }
         Commands::Transport { action } => match action {
             TransportAction::List => {
@@ -416,11 +453,7 @@ async fn main() -> Result<()> {
                     for c in &caps {
                         println!(
                             "#{:<2} {:<10} available={:<5} ifaces={:?} — {}",
-                            c.priority_rank,
-                            c.kind,
-                            c.available,
-                            c.active_interfaces,
-                            c.notes
+                            c.priority_rank, c.kind, c.available, c.active_interfaces, c.notes
                         );
                     }
                 })?;
@@ -457,7 +490,9 @@ async fn main() -> Result<()> {
                 cfg.save(&paths.config_file)?;
                 let res = SimpleResult {
                     ok: true,
-                    message: "Transport selection set to automatic priority (usb -> wifi -> bluetooth)".into(),
+                    message:
+                        "Transport selection set to automatic priority (usb -> wifi -> bluetooth)"
+                            .into(),
                 };
                 print_output(cli.json, &res, || println!("{}", res.message))?;
             }
@@ -467,7 +502,10 @@ async fn main() -> Result<()> {
                 if let Ok(reply) = send_daemon_command(&paths, DaemonCommand::Status).await {
                     print_output(cli.json, &reply, || {
                         if let Some(st) = &reply.state {
-                            println!("Virtual mic: {} (active={}) — {}", st.virtual_mic_name, st.virtual_mic_active, st.virtual_mic_note);
+                            println!(
+                                "Virtual mic: {} (active={}) — {}",
+                                st.virtual_mic_name, st.virtual_mic_active, st.virtual_mic_note
+                            );
                             if let Some(m) = &st.audio_metrics {
                                 println!(
                                     "State={:?} Decoded={} Lost={} Underruns={} Peak={:.1}dBFS RMS={:.1}dBFS Vol={:.0}% Muted={}",
@@ -525,7 +563,9 @@ async fn main() -> Result<()> {
             AudioAction::Mute => {
                 cfg.audio.muted = true;
                 cfg.save(&paths.config_file)?;
-                if let Ok(reply) = send_daemon_command(&paths, DaemonCommand::Mute { muted: true }).await {
+                if let Ok(reply) =
+                    send_daemon_command(&paths, DaemonCommand::Mute { muted: true }).await
+                {
                     return print_output(cli.json, &reply, || println!("{}", reply.message));
                 }
                 let res = SimpleResult {
@@ -537,7 +577,9 @@ async fn main() -> Result<()> {
             AudioAction::Unmute => {
                 cfg.audio.muted = false;
                 cfg.save(&paths.config_file)?;
-                if let Ok(reply) = send_daemon_command(&paths, DaemonCommand::Mute { muted: false }).await {
+                if let Ok(reply) =
+                    send_daemon_command(&paths, DaemonCommand::Mute { muted: false }).await
+                {
                     return print_output(cli.json, &reply, || println!("{}", reply.message));
                 }
                 let res = SimpleResult {
@@ -550,7 +592,9 @@ async fn main() -> Result<()> {
                 let vol = (percent.min(200) as f32) / 100.0;
                 cfg.audio.volume = vol;
                 cfg.save(&paths.config_file)?;
-                if let Ok(reply) = send_daemon_command(&paths, DaemonCommand::SetVolume { volume: vol }).await {
+                if let Ok(reply) =
+                    send_daemon_command(&paths, DaemonCommand::SetVolume { volume: vol }).await
+                {
                     return print_output(cli.json, &reply, || println!("{}", reply.message));
                 }
                 let res = SimpleResult {
@@ -584,6 +628,7 @@ async fn main() -> Result<()> {
                     message: "PhoneMic daemon is stopped".into(),
                 };
                 print_output(cli.json, &res, || println!("{}", res.message))?;
+                finish_with_ok(res.ok)?;
             }
         }
         Commands::Logs { lines } => {
@@ -610,10 +655,30 @@ async fn main() -> Result<()> {
             print_output(cli.json, &report, || {
                 println!("PhoneMic Diagnostics ({}/{})", report.os, report.arch);
                 println!("Config: {}", report.config_path);
-                println!("Trust Store: {} ({} paired)", report.trust_store_path, report.paired_device_count);
-                println!("Crypto self-test: {}", if report.crypto_self_test_passed { "PASS" } else { "FAIL" });
-                println!("Opus audio pipeline self-test: {}", if report.opus_pipeline_self_test_passed { "PASS" } else { "FAIL" });
-                println!("Virtual mic ready on current host: {}", report.virtual_mic_ready_on_current_host);
+                println!(
+                    "Trust Store: {} ({} paired)",
+                    report.trust_store_path, report.paired_device_count
+                );
+                println!(
+                    "Crypto self-test: {}",
+                    if report.crypto_self_test_passed {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    }
+                );
+                println!(
+                    "Opus audio pipeline self-test: {}",
+                    if report.opus_pipeline_self_test_passed {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    }
+                );
+                println!(
+                    "Virtual mic ready on current host: {}",
+                    report.virtual_mic_ready_on_current_host
+                );
                 for rec in &report.recommendations {
                     println!("  -> {rec}");
                 }

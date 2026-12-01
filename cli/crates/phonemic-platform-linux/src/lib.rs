@@ -7,7 +7,7 @@
 //! the user's existing default microphone unless explicitly configured.
 
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
@@ -83,7 +83,8 @@ pub fn probe_linux_audio() -> LinuxAudioEnvironment {
     let pw_cli_path = find_bin("pw-cli");
     let wpctl_path = find_bin("wpctl");
 
-    let pipewire_running = pw_cli_path.is_some() && process_or_server_active("pw-cli", &["info", "0"]);
+    let pipewire_running =
+        pw_cli_path.is_some() && process_or_server_active("pw-cli", &["info", "0"]);
     let wireplumber_running =
         wpctl_path.is_some() && process_or_server_active("wpctl", &["status"]);
     let pulse_compat_available =
@@ -173,6 +174,36 @@ pub fn set_default_source(source_name: &str) -> Result<(), LinuxAudioError> {
     Ok(())
 }
 
+/// Unload any leftover `phonemic_virtual_mic` `module-pipe-source` modules from prior crashed runs.
+pub fn cleanup_stale_virtual_mic_modules() {
+    let Ok(out) = Command::new("pactl")
+        .args(["list", "modules", "short"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let Some(id) = parts.next() else { continue };
+        let Some(module) = parts.next() else { continue };
+        let args = parts.next().unwrap_or("");
+        if module == "module-pipe-source" && args.contains("source_name=phonemic_virtual_mic") {
+            let _ = Command::new("pactl").args(["unload-module", id]).output();
+            for token in args.split_whitespace() {
+                if let Some(fifo) = token.strip_prefix("file=") {
+                    if fifo.contains("phonemic-virtual-mic-") && fifo.ends_with(".fifo") {
+                        let _ = fs::remove_file(fifo);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Live virtual microphone sink backed by PipeWire-Pulse / PulseAudio `module-pipe-source`.
 pub struct LinuxVirtualMic {
     pub device_name: String,
@@ -180,7 +211,8 @@ pub struct LinuxVirtualMic {
     pub sample_rate_hz: u32,
     pub channels: u8,
     fifo_path: PathBuf,
-    fifo_writer: Option<File>,
+    fifo_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    writer_thread: Option<std::thread::JoinHandle<()>>,
     module_id: Option<String>,
     previous_default_source: Option<String>,
     restore_default_on_drop: bool,
@@ -201,17 +233,22 @@ impl LinuxVirtualMic {
             return Err(LinuxAudioError::AudioBackendUnavailable(env.notes));
         }
 
+        let previous_default_source = env
+            .default_source
+            .clone()
+            .filter(|s| s != "phonemic_virtual_mic");
+        cleanup_stale_virtual_mic_modules();
+
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        let fifo_path = runtime_dir.join(format!("phonemic-virtual-mic-{}.fifo", std::process::id()));
+        let fifo_path =
+            runtime_dir.join(format!("phonemic-virtual-mic-{}.fifo", std::process::id()));
         if fifo_path.exists() {
             let _ = fs::remove_file(&fifo_path);
         }
 
-        let mkfifo_out = Command::new("mkfifo")
-            .arg(&fifo_path)
-            .output()?;
+        let mkfifo_out = Command::new("mkfifo").arg(&fifo_path).output()?;
         if !mkfifo_out.status.success() {
             return Err(LinuxAudioError::VirtualSourceFailed(
                 String::from_utf8_lossy(&mkfifo_out.stderr).to_string(),
@@ -242,17 +279,24 @@ impl LinuxVirtualMic {
             ));
         }
 
-        let module_id = String::from_utf8_lossy(&load_out.stdout)
-            .trim()
-            .to_string();
+        let module_id = String::from_utf8_lossy(&load_out.stdout).trim().to_string();
 
-        let previous_default_source = env.default_source.clone();
         if set_as_default {
             set_default_source(&source_name)?;
         }
 
-        // Open FIFO for non-blocking/buffered PCM writes after PipeWire/PulseAudio opens the reader end.
-        let fifo_writer = OpenOptions::new().write(true).open(&fifo_path)?;
+        // Open FIFO on a dedicated writer thread so async audio loops never block on PipeWire backpressure.
+        let mut fifo_writer = OpenOptions::new().write(true).open(&fifo_path)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let writer_thread = std::thread::Builder::new()
+            .name("phonemic-fifo-writer".into())
+            .spawn(move || {
+                while let Ok(bytes) = rx.recv() {
+                    if fifo_writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+            })?;
 
         Ok(Self {
             device_name: device_description.to_string(),
@@ -260,7 +304,8 @@ impl LinuxVirtualMic {
             sample_rate_hz,
             channels,
             fifo_path,
-            fifo_writer: Some(fifo_writer),
+            fifo_tx: Some(tx),
+            writer_thread: Some(writer_thread),
             module_id: Some(module_id),
             previous_default_source,
             restore_default_on_drop,
@@ -269,7 +314,7 @@ impl LinuxVirtualMic {
 
     /// Write interleaved `f32` PCM samples in `[-1.0, 1.0]` as `s16le` into the virtual mic FIFO.
     pub fn write_pcm_f32(&mut self, samples: &[f32]) -> Result<(), LinuxAudioError> {
-        let writer = self.fifo_writer.as_mut().ok_or_else(|| {
+        let tx = self.fifo_tx.as_ref().ok_or_else(|| {
             LinuxAudioError::VirtualSourceFailed("virtual mic FIFO writer is closed".into())
         })?;
         let mut bytes = Vec::with_capacity(samples.len() * 2);
@@ -277,8 +322,14 @@ impl LinuxVirtualMic {
             let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        writer.write_all(&bytes)?;
-        Ok(())
+        match tx.try_send(bytes) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                Err(LinuxAudioError::VirtualSourceFailed(
+                    "virtual mic FIFO writer thread exited".into(),
+                ))
+            }
+        }
     }
 
     pub fn set_system_mute(&self, muted: bool) -> Result<(), LinuxAudioError> {
@@ -308,7 +359,7 @@ impl LinuxVirtualMic {
     }
 
     pub fn shutdown(&mut self) {
-        self.fifo_writer = None;
+        self.fifo_tx = None;
         if self.restore_default_on_drop {
             if let Some(prev) = &self.previous_default_source {
                 if prev != &self.source_name {
@@ -318,6 +369,9 @@ impl LinuxVirtualMic {
         }
         if let Some(id) = self.module_id.take() {
             let _ = Command::new("pactl").args(["unload-module", &id]).output();
+        }
+        if let Some(handle) = self.writer_thread.take() {
+            let _ = handle.join();
         }
         if self.fifo_path.exists() {
             let _ = fs::remove_file(&self.fifo_path);
