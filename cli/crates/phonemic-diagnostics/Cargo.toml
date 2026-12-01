@@ -1,0 +1,18 @@
+[package]
+name = "phonemic-diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+phonemic-audio = { workspace = true }
+phonemic-codec = { workspace = true }
+phonemic-config = { workspace = true }
+phonemic-platform-linux = { workspace = true }
+phonemic-platform-macos = { workspace = true }
+phonemic-platform-windows = { workspace = true }
+phonemic-protocol = { workspace = true }
+phonemic-security = { workspace = true }
+phonemic-transport = { workspace = true }
+serde = { workspace = true }

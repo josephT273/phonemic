@@ -1,0 +1,10 @@
+[package]
+name = "phonemic-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opus1 = { workspace = true }
+phonemic-protocol = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phonemic-protocol",
+    "crates/phonemic-security",
+    "crates/phonemic-codec",
+    "crates/phonemic-audio",
+    "crates/phonemic-transport",
+    "crates/phonemic-discovery",
+    "crates/phonemic-config",
+    "crates/phonemic-diagnostics",
+    "crates/phonemic-platform-linux",
+    "crates/phonemic-platform-windows",
+    "crates/phonemic-platform-macos",
+    "crates/phonemic-core",
+    "crates/phonemic-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+directories = "5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+hkdf = "0.12"
+opus1 = "0.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.5"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+phonemic-protocol = { path = "crates/phonemic-protocol" }
+phonemic-security = { path = "crates/phonemic-security" }
+phonemic-codec = { path = "crates/phonemic-codec" }
+phonemic-audio = { path = "crates/phonemic-audio" }
+phonemic-transport = { path = "crates/phonemic-transport" }
+phonemic-discovery = { path = "crates/phonemic-discovery" }
+phonemic-config = { path = "crates/phonemic-config" }
+phonemic-diagnostics = { path = "crates/phonemic-diagnostics" }
+phonemic-platform-linux = { path = "crates/phonemic-platform-linux" }
+phonemic-platform-windows = { path = "crates/phonemic-platform-windows" }
+phonemic-platform-macos = { path = "crates/phonemic-platform-macos" }
+phonemic-core = { path = "crates/phonemic-core" }
