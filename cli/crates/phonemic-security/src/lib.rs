@@ -93,21 +93,24 @@ pub fn verify_signature_hex(
     signature_hex: &str,
 ) -> Result<(), SecurityError> {
     let pk_bytes = hex::decode(pubkey_hex)?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
-            expected: 32,
-            actual: v.len(),
-        })?;
-    let verifying = VerifyingKey::from_bytes(&pk_arr).map_err(|_| SecurityError::InvalidSignature)?;
+    let pk_arr: [u8; 32] =
+        pk_bytes
+            .try_into()
+            .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
+                expected: 32,
+                actual: v.len(),
+            })?;
+    let verifying =
+        VerifyingKey::from_bytes(&pk_arr).map_err(|_| SecurityError::InvalidSignature)?;
 
     let sig_bytes = hex::decode(signature_hex)?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
-            expected: 64,
-            actual: v.len(),
-        })?;
+    let sig_arr: [u8; 64] =
+        sig_bytes
+            .try_into()
+            .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
+                expected: 64,
+                actual: v.len(),
+            })?;
     let sig = Signature::from_bytes(&sig_arr);
     verifying
         .verify(message, &sig)
@@ -149,12 +152,13 @@ impl EphemeralExchange {
         receiver_is_server: bool,
     ) -> Result<SessionKeys, SecurityError> {
         let peer_bytes = hex::decode(peer_public_hex)?;
-        let peer_arr: [u8; 32] = peer_bytes
-            .try_into()
-            .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
-                expected: 32,
-                actual: v.len(),
-            })?;
+        let peer_arr: [u8; 32] =
+            peer_bytes
+                .try_into()
+                .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
+                    expected: 32,
+                    actual: v.len(),
+                })?;
         let peer_pub = X25519PublicKey::from(peer_arr);
         let shared = self.secret.diffie_hellman(&peer_pub);
 
@@ -452,21 +456,21 @@ impl TrustStore {
     }
 
     pub fn receiver_identity(&self) -> Result<IdentityKeyPair, SecurityError> {
-        let hex_secret = self
-            .data
-            .receiver_secret_hex
-            .as_deref()
-            .ok_or(SecurityError::InvalidKeyLength {
-                expected: 32,
-                actual: 0,
-            })?;
+        let hex_secret =
+            self.data
+                .receiver_secret_hex
+                .as_deref()
+                .ok_or(SecurityError::InvalidKeyLength {
+                    expected: 32,
+                    actual: 0,
+                })?;
         let raw = hex::decode(hex_secret)?;
-        let arr: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
-            SecurityError::InvalidKeyLength {
-                expected: 32,
-                actual: v.len(),
-            }
-        })?;
+        let arr: [u8; 32] =
+            raw.try_into()
+                .map_err(|v: Vec<u8>| SecurityError::InvalidKeyLength {
+                    expected: 32,
+                    actual: v.len(),
+                })?;
         Ok(IdentityKeyPair::from_secret_bytes(&arr))
     }
 
@@ -568,8 +572,12 @@ mod tests {
         let c_nonce = random_bytes_32();
         let s_nonce = random_bytes_32();
 
-        let c_keys = client_eph.complete(&s_pub, &c_nonce, &s_nonce, false).unwrap();
-        let s_keys = server_eph.complete(&c_pub, &c_nonce, &s_nonce, true).unwrap();
+        let c_keys = client_eph
+            .complete(&s_pub, &c_nonce, &s_nonce, false)
+            .unwrap();
+        let s_keys = server_eph
+            .complete(&c_pub, &c_nonce, &s_nonce, true)
+            .unwrap();
         let c_cipher = SessionCipher::new(&c_keys, false);
         let mut s_cipher = SessionCipher::new(&s_keys, true);
 
