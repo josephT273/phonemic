@@ -288,24 +288,33 @@ class ConnectionManager(
               PacketType.HELLO_ACK ->
                 runCatching { ackDeferred.complete(HelloAckPayload.decode(packet.payload)) }
               PacketType.AUTH_RESULT ->
-                runCatching { authDeferred.complete(AuthResultPayload.decode(packet.payload)) }
+                runCatching {
+                  val cipher = activeCipher ?: throw SecurityException("AUTH_RESULT without cipher")
+                  val decrypted = decryptPacket(cipher, packet)
+                  authDeferred.complete(AuthResultPayload.decode(decrypted))
+                }.onFailure { err ->
+                  authDeferred.completeExceptionally(err)
+                }
               PacketType.PAIR_RESPONSE ->
                 runCatching {
-                  val decrypted =
-                    activeCipher?.let { cipher ->
-                      if (packet.isEncrypted) {
-                        cipher.decrypt(packet.sequence, packet.payload)
-                      } else {
-                        packet.payload
-                      }
-                    } ?: packet.payload
+                  val cipher = activeCipher ?: throw SecurityException("PAIR_RESPONSE without cipher")
+                  val decrypted = decryptPacket(cipher, packet)
                   pairDeferred.complete(PairResponsePayload.decode(decrypted))
+                }.onFailure { err ->
+                  pairDeferred.completeExceptionally(err)
                 }
               PacketType.PONG -> handlePongPacket(packet)
               PacketType.BYE -> {
-                diagnostics.info("Connection", "Receiver closed session gracefully")
-                if (!userDisconnected) {
-                  handleConnectionDrop(endpoint, "Receiver closed session", 1)
+                val cipher = activeCipher
+                val verified =
+                  cipher == null || runCatching { decryptPacket(cipher, packet) }.isSuccess
+                if (verified) {
+                  diagnostics.info("Connection", "Receiver closed session gracefully")
+                  if (!userDisconnected) {
+                    handleConnectionDrop(endpoint, "Receiver closed session", 1)
+                  }
+                } else {
+                  diagnostics.warn("Security", "Rejected unauthenticated BYE packet")
                 }
               }
               else -> Unit
@@ -357,7 +366,7 @@ class ConnectionManager(
           )
         diagnostics.info(
           "Security",
-          "Pairing confirmation required for ${ack.receiverName} (code $verificationCode)",
+          "Pairing confirmation required for ${ack.receiverName}",
         )
 
         val approved = pairingSignal.await()
@@ -372,11 +381,12 @@ class ConnectionManager(
             clientPublicKeyFingerprint = clientFingerprint,
           )
         session.sendControlPacket(
-          ProtocolPacket(
+          encryptPacket(
+            cipher = cipher,
             type = PacketType.PAIR_REQUEST,
-            flags = 0,
+            baseFlags = 0,
             sequence = controlSeq.incrementAndGet(),
-            payload = pairRequest.encode(),
+            plaintext = pairRequest.encode(),
           )
         )
         val pairResp = withTimeout(HANDSHAKE_TIMEOUT_MS) { pairDeferred.await() }
@@ -409,11 +419,12 @@ class ConnectionManager(
             receiverNonce = ack.receiverNonce,
           )
         session.sendControlPacket(
-          ProtocolPacket(
+          encryptPacket(
+            cipher = cipher,
             type = PacketType.AUTH_PROOF,
-            flags = 0,
+            baseFlags = 0,
             sequence = controlSeq.incrementAndGet(),
-            payload = AuthProofPayload(clientId, proof).encode(),
+            plaintext = AuthProofPayload(clientId, proof).encode(),
           )
         )
         val authRes = withTimeout(HANDSHAKE_TIMEOUT_MS) { authDeferred.await() }
@@ -502,7 +513,7 @@ class ConnectionManager(
               )
               .encode()
 
-          var flags = PhoneMicProtocol.FLAG_ENCRYPTED
+          var flags = 0
           if (frame.isMuted) flags = flags or PhoneMicProtocol.FLAG_MUTED
           flags =
             flags or
@@ -511,21 +522,13 @@ class ConnectionManager(
                 AudioCodec.PCM_16 -> PhoneMicProtocol.FLAG_CODEC_PCM16
               }
 
-          val dummyForHeader =
-            ProtocolPacket(
-              type = PacketType.AUDIO_FRAME,
-              flags = flags,
-              sequence = frame.sequence,
-              payload = ByteArray(0),
-            )
-          // Compute ciphertext first so header payloadLength matches exact encrypted size
-          val encryptedBytes = cipher.encrypt(frame.sequence, payload)
           val packet =
-            ProtocolPacket(
+            encryptPacket(
+              cipher = cipher,
               type = PacketType.AUDIO_FRAME,
-              flags = flags,
+              baseFlags = flags,
               sequence = frame.sequence,
-              payload = encryptedBytes,
+              plaintext = payload,
             )
 
           try {
@@ -586,12 +589,14 @@ class ConnectionManager(
           val pingId = pingCounter.incrementAndGet()
           val clientMicros = System.nanoTime() / 1_000L
           lastPingSentNanos = System.nanoTime()
+          val cipher = activeCipher ?: break
           val pingPacket =
-            ProtocolPacket(
+            encryptPacket(
+              cipher = cipher,
               type = PacketType.PING,
-              flags = 0,
+              baseFlags = 0,
               sequence = controlSeq.incrementAndGet(),
-              payload = PingPayload(pingId, clientMicros).encode(),
+              plaintext = PingPayload(pingId, clientMicros).encode(),
             )
           try {
             session.sendControlPacket(pingPacket)
@@ -608,7 +613,9 @@ class ConnectionManager(
 
   private fun handlePongPacket(packet: ProtocolPacket) {
     runCatching {
-      val pong = PongPayload.decode(packet.payload)
+      val cipher = activeCipher ?: throw SecurityException("PONG without active cipher")
+      val decrypted = decryptPacket(cipher, packet)
+      val pong = PongPayload.decode(decrypted)
       val nowMicros = System.nanoTime() / 1_000L
       val rttMs = ((nowMicros - pong.clientTimestampMicros).coerceAtLeast(0L)) / 1_000.0
       val prev = previousRttMs
@@ -628,15 +635,17 @@ class ConnectionManager(
 
   suspend fun sendMuteControl(muted: Boolean) {
     val session = activeSession ?: return
+    val cipher = activeCipher ?: return
     if (!session.isOpen) return
     val cmd = if (muted) ControlCommand.SET_MUTED else ControlCommand.SET_UNMUTED
     runCatching {
       session.sendControlPacket(
-        ProtocolPacket(
+        encryptPacket(
+          cipher = cipher,
           type = PacketType.CONTROL,
-          flags = 0,
+          baseFlags = 0,
           sequence = controlSeq.incrementAndGet(),
-          payload = ControlPayload(cmd).encode(),
+          plaintext = ControlPayload(cmd).encode(),
         )
       )
     }
@@ -644,14 +653,16 @@ class ConnectionManager(
 
   suspend fun notifyAudioReconfigured(config: AudioConfig) {
     val session = activeSession ?: return
+    val cipher = activeCipher ?: return
     if (!session.isOpen) return
     runCatching {
       session.sendControlPacket(
-        ProtocolPacket(
+        encryptPacket(
+          cipher = cipher,
           type = PacketType.CONTROL,
-          flags = 0,
+          baseFlags = 0,
           sequence = controlSeq.incrementAndGet(),
-          payload =
+          plaintext =
             ControlPayload(
                 ControlCommand.RECONFIGURE_AUDIO,
                 config.sampleRate.hz,
@@ -706,14 +717,25 @@ class ConnectionManager(
     activeSession?.let { session ->
       if (session.isOpen) {
         runCatching {
-          session.sendControlPacket(
-            ProtocolPacket(
-              type = PacketType.BYE,
-              flags = 0,
-              sequence = controlSeq.incrementAndGet(),
-              payload = ByteArray(0),
-            )
-          )
+          val cipher = activeCipher
+          val byePacket =
+            if (cipher != null) {
+              encryptPacket(
+                cipher = cipher,
+                type = PacketType.BYE,
+                baseFlags = 0,
+                sequence = controlSeq.incrementAndGet(),
+                plaintext = ByteArray(0),
+              )
+            } else {
+              ProtocolPacket(
+                type = PacketType.BYE,
+                flags = 0,
+                sequence = controlSeq.incrementAndGet(),
+                payload = ByteArray(0),
+              )
+            }
+          session.sendControlPacket(byePacket)
         }
       }
     }
@@ -721,6 +743,41 @@ class ConnectionManager(
     _connectionState.value = ConnectionState.Disconnected
     diagnostics.resetTelemetry()
     diagnostics.info("Connection", "Disconnected by user")
+  }
+
+  private fun encryptPacket(
+    cipher: SessionCrypto.SessionCipher,
+    type: PacketType,
+    baseFlags: Int,
+    sequence: Long,
+    plaintext: ByteArray,
+  ): ProtocolPacket {
+    val flags = baseFlags or com.t273.mic.protocol.PhoneMicProtocol.FLAG_ENCRYPTED
+    val headerAad =
+      ProtocolPacket(
+          type = type,
+          flags = flags,
+          sequence = sequence,
+          payload = ByteArray(plaintext.size + GCM_TAG_BYTES),
+        )
+        .encodeHeader()
+    val encryptedBytes = cipher.encrypt(sequence, plaintext, headerAad)
+    return ProtocolPacket(
+      type = type,
+      flags = flags,
+      sequence = sequence,
+      payload = encryptedBytes,
+    )
+  }
+
+  private fun decryptPacket(
+    cipher: SessionCrypto.SessionCipher,
+    packet: ProtocolPacket,
+  ): ByteArray {
+    if (!packet.isEncrypted) {
+      throw SecurityException("Plaintext ${packet.type} packet rejected")
+    }
+    return cipher.decrypt(packet.sequence, packet.payload, packet.encodeHeader())
   }
 
   private suspend fun closeActiveSessionOnly() {
@@ -737,5 +794,6 @@ class ConnectionManager(
 
   companion object {
     const val HANDSHAKE_TIMEOUT_MS = 10_000L
+    private const val GCM_TAG_BYTES = 16
   }
 }

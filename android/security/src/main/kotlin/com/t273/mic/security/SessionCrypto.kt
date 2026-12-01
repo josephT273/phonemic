@@ -157,6 +157,8 @@ object SessionCrypto {
     private val key: SecretKey,
     private val noncePrefix: ByteArray,
   ) {
+    private val replayWindow = ReplayWindow()
+
     init {
       require(noncePrefix.size == 4) { "Nonce prefix must be 4 bytes" }
     }
@@ -169,12 +171,16 @@ object SessionCrypto {
       return cipher.doFinal(plaintext)
     }
 
+    @Synchronized
     fun decrypt(sequence: Long, ciphertext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray {
+      replayWindow.check(sequence)
       val nonce = buildNonce(sequence)
       val cipher = Cipher.getInstance(AES_GCM_ALGO)
       cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
       if (aad.isNotEmpty()) cipher.updateAAD(aad)
-      return cipher.doFinal(ciphertext)
+      val plaintext = cipher.doFinal(ciphertext)
+      replayWindow.accept(sequence)
+      return plaintext
     }
 
     private fun buildNonce(sequence: Long): ByteArray {
@@ -182,6 +188,54 @@ object SessionCrypto {
       buf.put(noncePrefix)
       buf.putLong(sequence)
       return buf.array()
+    }
+  }
+
+  private class ReplayWindow {
+    private var initialized = false
+    private var highestSeq = 0L
+    private var bitmap = java.math.BigInteger.ZERO
+
+    fun check(seq: Long) {
+      if (seq < 0L) throw SecurityException("Negative sequence number rejected: $seq")
+      if (!initialized) return
+      if (seq <= highestSeq) {
+        val diff = highestSeq - seq
+        if (diff >= 128L) {
+          throw SecurityException("Stale packet sequence $seq")
+        }
+        if (bitmap.testBit(diff.toInt())) {
+          throw SecurityException("Replay detected for sequence $seq")
+        }
+      }
+    }
+
+    fun accept(seq: Long) {
+      if (!initialized) {
+        initialized = true
+        highestSeq = seq
+        bitmap = java.math.BigInteger.ONE
+        return
+      }
+      if (seq > highestSeq) {
+        val shift = (seq - highestSeq).toInt().coerceAtMost(128)
+        bitmap =
+          if (seq - highestSeq >= 128L) {
+            java.math.BigInteger.ONE
+          } else {
+            bitmap.shiftLeft(shift).or(java.math.BigInteger.ONE).and(WINDOW_MASK)
+          }
+        highestSeq = seq
+      } else {
+        val diff = (highestSeq - seq).toInt()
+        if (diff in 0 until 128) {
+          bitmap = bitmap.setBit(diff)
+        }
+      }
+    }
+
+    companion object {
+      private val WINDOW_MASK = java.math.BigInteger.ONE.shiftLeft(128).subtract(java.math.BigInteger.ONE)
     }
   }
 }

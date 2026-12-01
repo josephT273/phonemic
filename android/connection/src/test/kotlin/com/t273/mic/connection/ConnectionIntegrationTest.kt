@@ -111,6 +111,7 @@ class ConnectionIntegrationTest {
 
     val receivedAudioPayloads = mutableListOf<ByteArray>()
     var activeSession: SimulatedSession? = null
+    var nextSessionPlaintextAuth = false
     private val issuedTokens = mutableMapOf<String, ByteArray>()
 
     override fun refreshCapability() = Unit
@@ -120,7 +121,10 @@ class ConnectionIntegrationTest {
     override suspend fun stopDiscovery() = Unit
 
     override suspend fun connect(endpoint: ReceiverEndpoint): TransportSession {
-      val session = SimulatedSession(type, endpoint, issuedTokens, receivedAudioPayloads)
+      val session =
+        SimulatedSession(type, endpoint, issuedTokens, receivedAudioPayloads).apply {
+          rejectAuthInPlaintext = nextSessionPlaintextAuth
+        }
       activeSession = session
       return session
     }
@@ -153,6 +157,21 @@ class ConnectionIntegrationTest {
     private var cipher: SessionCrypto.SessionCipher? = null
     private var clientId: String = ""
 
+    private fun encryptWithAad(type: PacketType, sequence: Long, plaintext: ByteArray): ProtocolPacket {
+      val flags = com.t273.mic.protocol.PhoneMicProtocol.FLAG_ENCRYPTED
+      val aad =
+        ProtocolPacket(type, flags, sequence, ByteArray(plaintext.size + 16)).encodeHeader()
+      val ct = cipher!!.encrypt(sequence, plaintext, aad)
+      return ProtocolPacket(type, flags, sequence, ct)
+    }
+
+    private fun decryptWithAad(packet: ProtocolPacket): ByteArray {
+      assertTrue("Expected encrypted ${packet.type}", packet.isEncrypted)
+      return cipher!!.decrypt(packet.sequence, packet.payload, packet.encodeHeader())
+    }
+
+    var rejectAuthInPlaintext = false
+
     override suspend fun sendControlPacket(packet: ProtocolPacket) {
       when (packet.type) {
         PacketType.HELLO -> {
@@ -178,15 +197,14 @@ class ConnectionIntegrationTest {
           _incoming.send(ProtocolPacket(PacketType.HELLO_ACK, 0, 1, ack.encode()))
         }
         PacketType.PAIR_REQUEST -> {
-          PairRequestPayload.decode(packet.payload)
+          PairRequestPayload.decode(decryptWithAad(packet))
           val token = SessionCrypto.generatePairingToken()
           issuedTokens[clientId] = token
           val resp = PairResponsePayload(accepted = true, pairingToken = token).encode()
-          val encrypted = cipher!!.encrypt(2L, resp)
-          _incoming.send(ProtocolPacket(PacketType.PAIR_RESPONSE, 0x01, 2L, encrypted))
+          _incoming.send(encryptWithAad(PacketType.PAIR_RESPONSE, 2L, resp))
         }
         PacketType.AUTH_PROOF -> {
-          val auth = AuthProofPayload.decode(packet.payload)
+          val auth = AuthProofPayload.decode(decryptWithAad(packet))
           val expectedToken = issuedTokens[auth.clientId]
           val ok =
             expectedToken != null &&
@@ -197,21 +215,24 @@ class ConnectionIntegrationTest {
                 serverNonce,
                 auth.hmacProof,
               )
-          _incoming.send(
-            ProtocolPacket(PacketType.AUTH_RESULT, 0, 3L, AuthResultPayload(ok).encode())
-          )
+          val authBody = AuthResultPayload(ok).encode()
+          if (rejectAuthInPlaintext) {
+            _incoming.send(ProtocolPacket(PacketType.AUTH_RESULT, 0, 3L, authBody))
+          } else {
+            _incoming.send(encryptWithAad(PacketType.AUTH_RESULT, 3L, authBody))
+          }
         }
         PacketType.PING -> {
-          val ping = PingPayload.decode(packet.payload)
+          val ping = PingPayload.decode(decryptWithAad(packet))
           val pong = PongPayload(ping.pingId, ping.clientTimestampMicros, 1, 0L)
-          _incoming.send(ProtocolPacket(PacketType.PONG, 0, 4L, pong.encode()))
+          _incoming.send(encryptWithAad(PacketType.PONG, 4L, pong.encode()))
         }
         else -> Unit
       }
     }
 
     override suspend fun sendAudioPacket(packet: ProtocolPacket) {
-      val decrypted = cipher!!.decrypt(packet.sequence, packet.payload)
+      val decrypted = decryptWithAad(packet)
       val frame = AudioFramePayload.decode(decrypted)
       synchronized(receivedAudioPayloads) {
         receivedAudioPayloads.add(frame.audioBytes)
@@ -220,7 +241,7 @@ class ConnectionIntegrationTest {
 
     suspend fun simulateUnexpectedDrop() {
       openFlag.set(false)
-      _incoming.send(ProtocolPacket(PacketType.BYE, 0, 99L, ByteArray(0)))
+      _incoming.send(encryptWithAad(PacketType.BYE, 99L, ByteArray(0)))
     }
 
     override suspend fun close() {
@@ -287,6 +308,9 @@ class ConnectionIntegrationTest {
           manager.connectionState.first { it is ConnectionState.PairingRequired }
         } as ConnectionState.PairingRequired
       assertEquals(6, pairingState.verificationCode.length)
+      // SEC-07: SAS verification code must never be written to diagnostics logs
+      val loggedText = diagnostics.logs.value.joinToString("\n") { "${it.message} ${it.detail.orEmpty()}" }
+      assertTrue("SAS code leaked into logs", !loggedText.contains(pairingState.verificationCode))
 
       manager.confirmPairing()
       connectJob.join()
@@ -316,5 +340,42 @@ class ConnectionIntegrationTest {
 
       manager.disconnect()
       assertTrue(manager.connectionState.value is ConnectionState.Disconnected)
+    }
+
+  @Test
+  fun `plaintext AUTH_RESULT is rejected during reconnect`() =
+    runBlocking {
+      val wifiEp =
+        ReceiverEndpoint("rx-sec", "Sec PC", TransportType.WIFI, host = "192.168.1.56")
+      val wifiTransport =
+        SimulatedTransport(TransportType.WIFI, TransportSupportStatus.AVAILABLE, listOf(wifiEp))
+      val tokenStore = InMemoryPairingTokenStore()
+      val settingsRepo = InMemorySettingsRepository()
+      val diagnostics = InMemoryDiagnosticsRecorder()
+
+      val manager =
+        ConnectionManager(
+          transports = listOf(wifiTransport),
+          tokenStore = tokenStore,
+          settingsRepository = settingsRepo,
+          audioEngine = FakeAudioCaptureEngine(),
+          diagnostics = diagnostics,
+          clientDisplayName = "Pixel Sec",
+          ioDispatcher = Dispatchers.Default,
+        )
+
+      // Pair once legitimately
+      val pairJob = launch { manager.connect(wifiEp) }
+      withTimeout(3_000) { manager.connectionState.first { it is ConnectionState.PairingRequired } }
+      manager.confirmPairing()
+      pairJob.join()
+      withTimeout(3_000) { manager.connectionState.first { it is ConnectionState.Connected } }
+      manager.disconnect()
+
+      // Now inject plaintext AUTH_RESULT on reconnect
+      settingsRepo.updateTransportSettings { it.copy(autoReconnect = false) }
+      wifiTransport.nextSessionPlaintextAuth = true
+      val ok = manager.connect(wifiEp)
+      assertTrue("Plaintext AUTH_RESULT must fail handshake", !ok)
     }
 }

@@ -73,4 +73,32 @@ class SessionCryptoTest {
     assertFalse(SessionCrypto.verifyAuthProof(otherToken, "phone-1", cNonce, rNonce, proof))
     assertFalse(SessionCrypto.verifyAuthProof(token, "wrong-client", cNonce, rNonce, proof))
   }
+
+  @Test
+  fun `replay protection rejects duplicate sequence and forged packets do not shift window`() {
+    val kpA = SessionCrypto.generateEphemeralKeyPair()
+    val kpB = SessionCrypto.generateEphemeralKeyPair()
+    val nA = SessionCrypto.randomBytes(16)
+    val nB = SessionCrypto.randomBytes(16)
+    val secret = SessionCrypto.computeSharedSecret(kpA.private, kpB.public.encoded)
+    val sender = SessionCrypto.deriveSessionKey(secret, nA, nB)
+    val receiver = SessionCrypto.deriveSessionKey(secret, nA, nB)
+
+    val aad1 = "hdr-1".toByteArray()
+    val ct1 = sender.encrypt(1L, "frame-1".toByteArray(), aad1)
+    assertArrayEquals("frame-1".toByteArray(), receiver.decrypt(1L, ct1, aad1))
+
+    assertThrows(SecurityException::class.java) {
+      receiver.decrypt(1L, ct1, aad1)
+    }
+
+    // Forged high-sequence packet fails AEAD and must not advance replay window
+    assertThrows(AEADBadTagException::class.java) {
+      receiver.decrypt(999_999L, ByteArray(32) { 0x55 }, "forged".toByteArray())
+    }
+
+    val aad2 = "hdr-2".toByteArray()
+    val ct2 = sender.encrypt(2L, "frame-2".toByteArray(), aad2)
+    assertArrayEquals("frame-2".toByteArray(), receiver.decrypt(2L, ct2, aad2))
+  }
 }
