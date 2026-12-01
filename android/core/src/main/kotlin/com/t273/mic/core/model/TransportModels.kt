@@ -51,7 +51,7 @@ data class ReceiverEndpoint(
       }
 
   companion object {
-    const val DEFAULT_PORT = 47273
+    const val DEFAULT_PORT = 47700
   }
 }
 

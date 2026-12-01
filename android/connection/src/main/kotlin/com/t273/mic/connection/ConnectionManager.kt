@@ -11,27 +11,33 @@ import com.t273.mic.core.model.TransportSelectionMode
 import com.t273.mic.core.model.TransportSupportStatus
 import com.t273.mic.core.model.TransportType
 import com.t273.mic.diagnostics.DiagnosticsRecorder
-import com.t273.mic.protocol.AudioFramePayload
-import com.t273.mic.protocol.AuthProofPayload
-import com.t273.mic.protocol.AuthResultPayload
-import com.t273.mic.protocol.ControlCommand
-import com.t273.mic.protocol.ControlPayload
-import com.t273.mic.protocol.HelloAckPayload
-import com.t273.mic.protocol.HelloPayload
-import com.t273.mic.protocol.PacketType
-import com.t273.mic.protocol.PairRequestPayload
-import com.t273.mic.protocol.PairResponsePayload
+import com.t273.mic.protocol.AudioPacketPayload
+import com.t273.mic.protocol.AuthChallengeMsg
+import com.t273.mic.protocol.AuthResponseMsg
+import com.t273.mic.protocol.ClientHelloMsg
+import com.t273.mic.protocol.DisconnectNoticeMsg
+import com.t273.mic.protocol.ErrorReportMsg
+import com.t273.mic.protocol.HeartbeatAckMsg
+import com.t273.mic.protocol.HeartbeatMsg
+import com.t273.mic.protocol.MessageType
+import com.t273.mic.protocol.MuteStateMsg
+import com.t273.mic.protocol.PairChallengeMsg
+import com.t273.mic.protocol.PairConfirmMsg
+import com.t273.mic.protocol.PairRejectMsg
+import com.t273.mic.protocol.PairRequestMsg
+import com.t273.mic.protocol.Phm1AudioFormatSpec
+import com.t273.mic.protocol.Phm1Json
 import com.t273.mic.protocol.PhoneMicProtocol
-import com.t273.mic.protocol.PingPayload
-import com.t273.mic.protocol.PongPayload
 import com.t273.mic.protocol.ProtocolPacket
+import com.t273.mic.protocol.ServerHelloMsg
+import com.t273.mic.protocol.SessionAcceptMsg
+import com.t273.mic.protocol.SessionNegotiateMsg
 import com.t273.mic.security.PairingTokenStore
 import com.t273.mic.security.SessionCrypto
 import com.t273.mic.settings.PhoneMicSettings
 import com.t273.mic.settings.SettingsRepository
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
@@ -45,8 +51,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -58,10 +62,9 @@ class ConnectionManager(
   private val audioEngine: AudioCaptureEngine,
   private val diagnostics: DiagnosticsRecorder,
   private val clientDisplayName: String,
-  private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
   private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
-  private val transportByType = transports.associateBy { it.type }
 
   private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
   val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -74,6 +77,7 @@ class ConnectionManager(
 
   private var activeSession: TransportSession? = null
   private var activeCipher: SessionCrypto.SessionCipher? = null
+  private var encryptionActive = false
   private var pendingPairingContext: PendingPairing? = null
 
   private var sessionJob: Job? = null
@@ -84,9 +88,8 @@ class ConnectionManager(
   @Volatile private var userDisconnected = false
   @Volatile private var lastTargetEndpoint: ReceiverEndpoint? = null
 
-  private val controlSeq = AtomicLong(0L)
-  private val pingCounter = AtomicInteger(0)
-  private var lastPingSentNanos = 0L
+  private val plainSeq = AtomicLong(0L)
+  private val encryptedTxSeq = AtomicLong(0L)
   private var previousRttMs: Double? = null
   private var bitrateWindowBytes = 0L
   private var bitrateWindowStartMs = System.currentTimeMillis()
@@ -94,13 +97,6 @@ class ConnectionManager(
   private var framesDroppedCount = 0L
 
   private data class PendingPairing(
-    val session: TransportSession,
-    val endpoint: ReceiverEndpoint,
-    val ack: HelloAckPayload,
-    val cipher: SessionCrypto.SessionCipher,
-    val verificationCode: String,
-    val clientKeyFingerprint: String,
-    val clientNonce: ByteArray,
     val pairingCompleteSignal: CompletableDeferred<Boolean>,
   )
 
@@ -175,45 +171,39 @@ class ConnectionManager(
       }
 
     for (type in transportOrder) {
-      if (type == TransportType.BLUETOOTH && !settings.bluetoothEnabled) continue
-      val cap = caps[type]
-      if (cap != null && cap.status != TransportSupportStatus.AVAILABLE) continue
-
-      val matching = candidates.filter { it.transportType == type }
-      if (matching.isEmpty()) continue
-
-      val selectedMatch =
-        settings.selectedReceiverId?.let { id -> matching.firstOrNull { it.id == id } }
-      if (selectedMatch != null) return selectedMatch
-
-      val trustedMatch = matching.firstOrNull { it.isTrusted }
-      if (trustedMatch != null) return trustedMatch
-
-      return matching.first()
+      val cap = caps[type] ?: continue
+      if (cap.status == TransportSupportStatus.HARDWARE_UNAVAILABLE || cap.status == TransportSupportStatus.UNSUPPORTED_CONFIGURATION) {
+        continue
+      }
+      val preferred =
+        candidates.firstOrNull { it.transportType == type && it.id == settings.selectedReceiverId }
+          ?: candidates.firstOrNull { it.transportType == type && it.isTrusted }
+          ?: candidates.firstOrNull { it.transportType == type }
+      if (preferred != null) return preferred
     }
     return null
   }
 
   suspend fun connectAuto(): Boolean {
-    val endpoint = selectEndpointByPriority()
-    if (endpoint == null) {
-      _connectionState.value =
-        ConnectionState.Error(
-          message = "No reachable USB, Wi-Fi, or Bluetooth receiver found",
-          recoverable = true,
-        )
-      diagnostics.warn("Connection", "Auto-connect found no available receiver")
+    val target = selectEndpointByPriority()
+    if (target == null) {
+      diagnostics.warn("Connection", "No available receiver endpoint found for auto-connect")
       return false
     }
-    return connect(endpoint)
+    return connect(target)
   }
 
-  suspend fun connectManualWifi(host: String, port: Int, name: String? = null): Boolean {
+  suspend fun connectManualWifi(
+    host: String,
+    port: Int = PhoneMicProtocol.DEFAULT_PORT,
+    friendlyName: String = "",
+  ): Boolean {
     val trimmedHost = host.trim()
+    val name = friendlyName.trim().ifEmpty { trimmedHost }
     val endpoint =
       ReceiverEndpoint(
         id = "wifi:$trimmedHost:$port",
-        name = name?.takeIf { it.isNotBlank() } ?: trimmedHost,
+        name = name,
         transportType = TransportType.WIFI,
         host = trimmedHost,
         port = port,
@@ -224,24 +214,35 @@ class ConnectionManager(
 
   suspend fun connect(endpoint: ReceiverEndpoint): Boolean {
     userDisconnected = false
-    lastTargetEndpoint = endpoint
     reconnectJob?.cancel()
+    lastTargetEndpoint = endpoint
     return establishSession(endpoint, attempt = 1)
   }
 
+  private fun transportWireName(type: TransportType): String =
+    when (type) {
+      TransportType.USB -> "usb"
+      TransportType.WIFI -> "wifi"
+      TransportType.BLUETOOTH -> "bluetooth"
+    }
+
   private suspend fun establishSession(endpoint: ReceiverEndpoint, attempt: Int): Boolean {
     closeActiveSessionOnly()
-    val transport = transportByType[endpoint.transportType]
+    plainSeq.set(0L)
+    encryptedTxSeq.set(0L)
+    encryptionActive = false
+
+    val transport = transports.firstOrNull { it.type == endpoint.transportType }
     if (transport == null) {
       _connectionState.value =
-        ConnectionState.Error("Unsupported transport ${endpoint.transportType.displayName}")
+        ConnectionState.Error("Transport ${endpoint.transportType.displayName} unavailable", false)
       return false
     }
 
     _connectionState.value = ConnectionState.Connecting(endpoint, endpoint.transportType)
     diagnostics.info(
       "Connection",
-      "Connecting to ${endpoint.name} via ${endpoint.transportType.displayName} (attempt $attempt)",
+      "Connecting to ${endpoint.name} via ${endpoint.transportType.shortLabel}",
     )
 
     val session =
@@ -258,63 +259,85 @@ class ConnectionManager(
 
     return try {
       val config = settingsRepository.settings.value.audioConfig
-      val ecdhKeyPair = SessionCrypto.generateEphemeralKeyPair()
-      val clientPubDer = ecdhKeyPair.public.encoded
-      val clientNonce = SessionCrypto.randomBytes(16)
-      val clientId = settingsRepository.settings.value.deviceId
+      val identity = tokenStore.getOrCreateIdentityKeyPair()
+      val eph = SessionCrypto.EphemeralExchange.create()
+      val clientNonce = SessionCrypto.randomBytes(32)
+      val deviceId = settingsRepository.settings.value.deviceId
 
-      val hello =
-        HelloPayload(
-          clientId = clientId,
-          clientName = clientDisplayName,
-          sampleRateHz = config.sampleRate.hz,
-          channelCount = config.channelCount,
-          frameDurationMs = config.frameDurationMs.ms,
-          bitrateBps = config.opusBitrate.bps,
-          preferredCodec = config.preferredCodec,
-          supportedCodecs = listOf(AudioCodec.OPUS, AudioCodec.PCM_16),
-          clientPublicKeyDer = clientPubDer,
-          clientNonce = clientNonce,
-        )
-
-      val ackDeferred = CompletableDeferred<HelloAckPayload>()
-      val authDeferred = CompletableDeferred<AuthResultPayload>()
-      val pairDeferred = CompletableDeferred<PairResponsePayload>()
+      val serverHelloDeferred = CompletableDeferred<ServerHelloMsg>()
+      val pairChallengeDeferred = CompletableDeferred<PairChallengeMsg>()
+      val authChallengeDeferred = CompletableDeferred<AuthChallengeMsg>()
+      val sessionAcceptDeferred = CompletableDeferred<SessionAcceptMsg>()
 
       sessionJob =
         scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
           session.incomingPackets.collect { packet ->
             when (packet.type) {
-              PacketType.HELLO_ACK ->
-                runCatching { ackDeferred.complete(HelloAckPayload.decode(packet.payload)) }
-              PacketType.AUTH_RESULT ->
+              MessageType.SERVER_HELLO ->
                 runCatching {
-                  val cipher = activeCipher ?: throw SecurityException("AUTH_RESULT without cipher")
-                  val decrypted = decryptPacket(cipher, packet)
-                  authDeferred.complete(AuthResultPayload.decode(decrypted))
-                }.onFailure { err ->
-                  authDeferred.completeExceptionally(err)
-                }
-              PacketType.PAIR_RESPONSE ->
+                  val env = Phm1Json.decodeEnvelope(packet.payload)
+                  serverHelloDeferred.complete(Phm1Json.decodeBody(env))
+                }.onFailure { serverHelloDeferred.completeExceptionally(it) }
+              MessageType.PAIR_CHALLENGE ->
                 runCatching {
-                  val cipher = activeCipher ?: throw SecurityException("PAIR_RESPONSE without cipher")
-                  val decrypted = decryptPacket(cipher, packet)
-                  pairDeferred.complete(PairResponsePayload.decode(decrypted))
-                }.onFailure { err ->
-                  pairDeferred.completeExceptionally(err)
+                  val env = Phm1Json.decodeEnvelope(packet.payload)
+                  pairChallengeDeferred.complete(Phm1Json.decodeBody(env))
+                }.onFailure { pairChallengeDeferred.completeExceptionally(it) }
+              MessageType.PAIR_REJECT ->
+                runCatching {
+                  val env = Phm1Json.decodeEnvelope(packet.payload)
+                  val rej = Phm1Json.decodeBody<PairRejectMsg>(env)
+                  val err = SecurityException("Pairing rejected: ${rej.reason}")
+                  pairChallengeDeferred.completeExceptionally(err)
+                  authChallengeDeferred.completeExceptionally(err)
                 }
-              PacketType.PONG -> handlePongPacket(packet)
-              PacketType.BYE -> {
+              MessageType.AUTH_CHALLENGE ->
+                runCatching {
+                  val env = Phm1Json.decodeEnvelope(packet.payload)
+                  authChallengeDeferred.complete(Phm1Json.decodeBody(env))
+                }.onFailure { authChallengeDeferred.completeExceptionally(it) }
+              MessageType.SESSION_ACCEPT ->
+                runCatching {
+                  val cipher =
+                    activeCipher ?: throw SecurityException("SESSION_ACCEPT without cipher")
+                  val pt = decryptPacket(cipher, packet)
+                  val env = Phm1Json.decodeEnvelope(pt)
+                  sessionAcceptDeferred.complete(Phm1Json.decodeBody(env))
+                }.onFailure { sessionAcceptDeferred.completeExceptionally(it) }
+              MessageType.HEARTBEAT_ACK -> handleHeartbeatAck(packet)
+              MessageType.MUTE_STATE ->
+                runCatching {
+                  val cipher = activeCipher ?: return@runCatching
+                  val pt = decryptPacket(cipher, packet)
+                  val env = Phm1Json.decodeEnvelope(pt)
+                  val mute = Phm1Json.decodeBody<MuteStateMsg>(env)
+                  diagnostics.info("Audio", "Receiver mute sync: ${mute.muted}")
+                }
+              MessageType.ERROR_REPORT ->
+                runCatching {
+                  val pt =
+                    if (packet.isEncrypted) {
+                      val cipher = activeCipher ?: return@runCatching
+                      decryptPacket(cipher, packet)
+                    } else {
+                      packet.payload
+                    }
+                  val env = Phm1Json.decodeEnvelope(pt)
+                  val err = Phm1Json.decodeBody<ErrorReportMsg>(env)
+                  diagnostics.error("Receiver", err.message)
+                }
+              MessageType.DISCONNECT -> {
                 val cipher = activeCipher
                 val verified =
-                  cipher == null || runCatching { decryptPacket(cipher, packet) }.isSuccess
+                  !encryptionActive ||
+                    (cipher != null && runCatching { decryptPacket(cipher, packet) }.isSuccess)
                 if (verified) {
                   diagnostics.info("Connection", "Receiver closed session gracefully")
                   if (!userDisconnected) {
                     handleConnectionDrop(endpoint, "Receiver closed session", 1)
                   }
                 } else {
-                  diagnostics.warn("Security", "Rejected unauthenticated BYE packet")
+                  diagnostics.warn("Security", "Rejected unauthenticated DISCONNECT packet")
                 }
               }
               else -> Unit
@@ -322,51 +345,76 @@ class ConnectionManager(
           }
         }
 
+      val clientHello =
+        ClientHelloMsg(
+          deviceId = deviceId,
+          deviceName = clientDisplayName,
+          transport = transportWireName(endpoint.transportType),
+          identityPubkeyHex = identity.publicKeyHex,
+          ephemeralX25519Hex = eph.publicHex,
+          clientNonceHex = SessionCrypto.bytesToHex(clientNonce),
+        )
       session.sendControlPacket(
         ProtocolPacket(
-          type = PacketType.HELLO,
-          flags = 0,
-          sequence = controlSeq.incrementAndGet(),
-          payload = hello.encode(),
+          type = MessageType.CLIENT_HELLO,
+          flags = PhoneMicProtocol.FLAG_CONTROL,
+          sequence = plainSeq.incrementAndGet(),
+          timestampUs = System.nanoTime() / 1_000L,
+          payload = Phm1Json.encodeEnvelope("client_hello", clientHello),
         )
       )
 
-      val ack = withTimeout(HANDSHAKE_TIMEOUT_MS) { ackDeferred.await() }
-      val sharedSecret =
-        SessionCrypto.computeSharedSecret(ecdhKeyPair.private, ack.receiverPublicKeyDer)
-      val cipher =
-        SessionCrypto.deriveSessionKey(sharedSecret, clientNonce, ack.receiverNonce)
+      val serverHello = withTimeout(HANDSHAKE_TIMEOUT_MS) { serverHelloDeferred.await() }
+      val serverNonce = SessionCrypto.hexToBytes(serverHello.serverNonceHex)
+      val keys =
+        eph.complete(
+          peerPublicHex = serverHello.ephemeralX25519Hex,
+          clientNonce = clientNonce,
+          serverNonce = serverNonce,
+          receiverIsServer = false,
+        )
+      val cipher = SessionCrypto.SessionCipher(keys, receiverIsServer = false)
       activeCipher = cipher
 
-      val verificationCode =
-        SessionCrypto.generateShortVerificationCode(sharedSecret, clientNonce, ack.receiverNonce)
-      val receiverFingerprint = SessionCrypto.fingerprintHex(ack.receiverPublicKeyDer)
-      val clientFingerprint = SessionCrypto.fingerprintHex(clientPubDer)
+      val storedPubkeyBytes = tokenStore.getToken(serverHello.receiverId)
+      val storedPubkeyHex = storedPubkeyBytes?.toString(Charsets.UTF_8)
+      if (storedPubkeyHex != null && storedPubkeyHex != serverHello.identityPubkeyHex) {
+        throw SecurityException("Receiver Ed25519 identity key mismatch")
+      }
 
-      val storedToken = tokenStore.getToken(ack.receiverId)
-      if (ack.pairingRequired || storedToken == null) {
-        val pairingSignal = CompletableDeferred<Boolean>()
-        pendingPairingContext =
-          PendingPairing(
-            session = session,
-            endpoint = endpoint.copy(id = ack.receiverId, name = ack.receiverName),
-            ack = ack,
-            cipher = cipher,
-            verificationCode = verificationCode,
-            clientKeyFingerprint = clientFingerprint,
-            clientNonce = clientNonce,
-            pairingCompleteSignal = pairingSignal,
+      if (!serverHello.paired || storedPubkeyHex == null) {
+        val signPayload = "$deviceId:$clientDisplayName:${serverHello.serverNonceHex}"
+        val pairReq =
+          PairRequestMsg(
+            deviceId = deviceId,
+            deviceName = clientDisplayName,
+            identityPubkeyHex = identity.publicKeyHex,
+            signatureHex = identity.signHex(signPayload.toByteArray(Charsets.UTF_8)),
           )
+        session.sendControlPacket(
+          ProtocolPacket(
+            type = MessageType.PAIR_REQUEST,
+            flags = PhoneMicProtocol.FLAG_CONTROL,
+            sequence = plainSeq.incrementAndGet(),
+            timestampUs = System.nanoTime() / 1_000L,
+            payload = Phm1Json.encodeEnvelope("pair_request", pairReq),
+          )
+        )
+
+        val challenge = withTimeout(HANDSHAKE_TIMEOUT_MS) { pairChallengeDeferred.await() }
+        val pairingSignal = CompletableDeferred<Boolean>()
+        pendingPairingContext = PendingPairing(pairingCompleteSignal = pairingSignal)
+        val receiverFp = SessionCrypto.keyFingerprint(serverHello.identityPubkeyHex)
         _connectionState.value =
           ConnectionState.PairingRequired(
-            receiver = endpoint.copy(id = ack.receiverId, name = ack.receiverName),
+            receiver = endpoint.copy(id = serverHello.receiverId, name = serverHello.receiverName),
             transport = endpoint.transportType,
-            verificationCode = verificationCode,
-            challengeHex = receiverFingerprint,
+            verificationCode = challenge.sasCode,
+            challengeHex = receiverFp,
           )
         diagnostics.info(
           "Security",
-          "Pairing confirmation required for ${ack.receiverName}",
+          "Pairing confirmation required for ${serverHello.receiverName}",
         )
 
         val approved = pairingSignal.await()
@@ -375,77 +423,107 @@ class ConnectionManager(
           return false
         }
 
-        val pairRequest =
-          PairRequestPayload(
-            verificationCode = verificationCode,
-            clientPublicKeyFingerprint = clientFingerprint,
+        val confirm =
+          PairConfirmMsg(
+            deviceId = deviceId,
+            challengeNonceHex = challenge.challengeNonceHex,
+            signatureHex =
+              identity.signHex(challenge.challengeNonceHex.toByteArray(Charsets.UTF_8)),
+            userConfirmed = true,
           )
         session.sendControlPacket(
-          encryptPacket(
-            cipher = cipher,
-            type = PacketType.PAIR_REQUEST,
-            baseFlags = 0,
-            sequence = controlSeq.incrementAndGet(),
-            plaintext = pairRequest.encode(),
+          ProtocolPacket(
+            type = MessageType.PAIR_CONFIRM,
+            flags = PhoneMicProtocol.FLAG_CONTROL,
+            sequence = plainSeq.incrementAndGet(),
+            timestampUs = System.nanoTime() / 1_000L,
+            payload = Phm1Json.encodeEnvelope("pair_confirm", confirm),
           )
         )
-        val pairResp = withTimeout(HANDSHAKE_TIMEOUT_MS) { pairDeferred.await() }
-        if (!pairResp.accepted || pairResp.pairingToken.isEmpty()) {
-          throw SecurityException("Pairing rejected: ${pairResp.reason}")
-        }
 
         val now = System.currentTimeMillis()
         val trusted =
           PairedReceiver(
-            id = ack.receiverId,
-            name = ack.receiverName,
+            id = serverHello.receiverId,
+            name = serverHello.receiverName,
             preferredTransport = endpoint.transportType,
             host = endpoint.host,
             port = endpoint.port,
             bluetoothAddress = endpoint.bluetoothAddress,
             pairedAtEpochMs = now,
             lastConnectedEpochMs = now,
-            keyFingerprint = receiverFingerprint,
+            keyFingerprint = receiverFp,
           )
-        tokenStore.savePairedReceiver(trusted, pairResp.pairingToken)
-        settingsRepository.setSelectedReceiverId(trusted.id)
-        diagnostics.info("Security", "Paired and encrypted token saved for ${trusted.name}")
-      } else {
-        val proof =
-          SessionCrypto.computeAuthProof(
-            pairingToken = storedToken,
-            clientId = clientId,
-            clientNonce = clientNonce,
-            receiverNonce = ack.receiverNonce,
-          )
-        session.sendControlPacket(
-          encryptPacket(
-            cipher = cipher,
-            type = PacketType.AUTH_PROOF,
-            baseFlags = 0,
-            sequence = controlSeq.incrementAndGet(),
-            plaintext = AuthProofPayload(clientId, proof).encode(),
-          )
+        tokenStore.savePairedReceiver(
+          trusted,
+          serverHello.identityPubkeyHex.toByteArray(Charsets.UTF_8),
         )
-        val authRes = withTimeout(HANDSHAKE_TIMEOUT_MS) { authDeferred.await() }
-        if (!authRes.authenticated) {
-          tokenStore.removeReceiver(ack.receiverId)
-          throw SecurityException("Authentication rejected: ${authRes.message}")
-        }
-        tokenStore.updateLastConnected(ack.receiverId, System.currentTimeMillis())
-        settingsRepository.setSelectedReceiverId(ack.receiverId)
-        diagnostics.info("Security", "Authenticated with trusted receiver ${ack.receiverName}")
+        settingsRepository.setSelectedReceiverId(trusted.id)
+        diagnostics.info("Security", "Paired and saved Ed25519 identity for ${trusted.name}")
       }
 
+      val authChal = withTimeout(HANDSHAKE_TIMEOUT_MS) { authChallengeDeferred.await() }
+      val authMsg = "${authChal.challengeNonceHex}:${serverHello.serverNonceHex}"
+      val authResp =
+        AuthResponseMsg(
+          deviceId = deviceId,
+          signatureHex = identity.signHex(authMsg.toByteArray(Charsets.UTF_8)),
+        )
+      session.sendControlPacket(
+        ProtocolPacket(
+          type = MessageType.AUTH_RESPONSE,
+          flags = PhoneMicProtocol.FLAG_CONTROL,
+          sequence = plainSeq.incrementAndGet(),
+          timestampUs = System.nanoTime() / 1_000L,
+          payload = Phm1Json.encodeEnvelope("auth_response", authResp),
+        )
+      )
+
+      // All frames after AuthResponse are ChaCha20-Poly1305 AEAD encrypted with 30B PHM1 header AAD
+      encryptionActive = true
+      val negotiate =
+        SessionNegotiateMsg(
+          desiredAudio =
+            Phm1AudioFormatSpec(
+              codec = if (config.preferredCodec == AudioCodec.OPUS) "opus" else "pcm16",
+              sampleRateHz = config.sampleRate.hz,
+              channels = config.channelCount,
+              frameDurationMs = config.frameDurationMs.ms,
+              bitrateBps = config.opusBitrate.bps,
+              inbandFec = true,
+              dtx = false,
+            ),
+          targetJitterMs = 20,
+          preferredTransport = transportWireName(endpoint.transportType),
+        )
+      session.sendControlPacket(
+        encryptPacket(
+          cipher = cipher,
+          type = MessageType.SESSION_NEGOTIATE,
+          baseFlags = PhoneMicProtocol.FLAG_CONTROL,
+          sequence = encryptedTxSeq.incrementAndGet(),
+          timestampUs = System.nanoTime() / 1_000L,
+          plaintext = Phm1Json.encodeEnvelope("session_negotiate", negotiate),
+        )
+      )
+
+      val accept = withTimeout(HANDSHAKE_TIMEOUT_MS) { sessionAcceptDeferred.await() }
+      tokenStore.updateLastConnected(serverHello.receiverId, System.currentTimeMillis())
+      settingsRepository.setSelectedReceiverId(serverHello.receiverId)
       pendingPairingContext = null
+
       val connectedEndpoint =
-        endpoint.copy(id = ack.receiverId, name = ack.receiverName, isTrusted = true)
+        endpoint.copy(
+          id = serverHello.receiverId,
+          name = serverHello.receiverName,
+          isTrusted = true,
+        )
       lastTargetEndpoint = connectedEndpoint
-      onSessionAuthenticated(session, connectedEndpoint, ack, cipher)
+      onSessionAuthenticated(session, connectedEndpoint, accept, cipher)
       true
     } catch (e: Exception) {
       pendingPairingContext = null
-      diagnostics.error("Connection", "Handshake failed", e.message)
+      diagnostics.error("Connection", "PHM1 handshake failed", e.message)
       handleConnectionDrop(endpoint, e.message ?: "Handshake error", attempt)
       false
     }
@@ -463,7 +541,7 @@ class ConnectionManager(
   private fun onSessionAuthenticated(
     session: TransportSession,
     endpoint: ReceiverEndpoint,
-    ack: HelloAckPayload,
+    accept: SessionAcceptMsg,
     cipher: SessionCrypto.SessionCipher,
   ) {
     framesSentCount = 0L
@@ -472,26 +550,29 @@ class ConnectionManager(
     bitrateWindowStartMs = System.currentTimeMillis()
     previousRttMs = null
 
+    val negotiatedCodec =
+      if (accept.negotiatedAudio.codec == "pcm16") AudioCodec.PCM_16 else AudioCodec.OPUS
+
     _connectionState.value =
       ConnectionState.Connected(
         receiver = endpoint,
         transport = session.transportType,
         encrypted = true,
-        negotiatedCodec = ack.acceptedCodec,
-        sampleRateHz = ack.acceptedSampleRateHz,
+        negotiatedCodec = negotiatedCodec,
+        sampleRateHz = accept.negotiatedAudio.sampleRateHz,
         connectedSinceEpochMs = System.currentTimeMillis(),
       )
 
     diagnostics.updateTelemetry {
       it.copy(
         transportType = session.transportType,
-        activeCodec = ack.acceptedCodec,
+        activeCodec = negotiatedCodec,
         encrypted = true,
       )
     }
 
     startAudioPump(session, endpoint, cipher)
-    startHeartbeat(session, endpoint)
+    startHeartbeat(session, endpoint, cipher)
   }
 
   private fun startAudioPump(
@@ -504,30 +585,27 @@ class ConnectionManager(
       scope.launch {
         audioEngine.encodedFrames.collect { frame ->
           if (!session.isOpen) return@collect
+          val cfg = settingsRepository.settings.value.audioConfig
           val payload =
-            AudioFramePayload(
-                timestampMicros = frame.timestampMicros,
+            AudioPacketPayload(
+                dtxSilence = frame.isMuted,
+                hasFec = frame.codec == AudioCodec.OPUS,
+                senderMuted = frame.isMuted,
                 codec = frame.codec,
-                sampleCount = frame.sampleCount,
-                audioBytes = frame.payload,
+                sampleRateHz = cfg.sampleRate.hz,
+                channels = cfg.channelCount,
+                frameSamplesPerChannel = frame.sampleCount,
+                data = frame.payload,
               )
               .encode()
-
-          var flags = 0
-          if (frame.isMuted) flags = flags or PhoneMicProtocol.FLAG_MUTED
-          flags =
-            flags or
-              when (frame.codec) {
-                AudioCodec.OPUS -> PhoneMicProtocol.FLAG_CODEC_OPUS
-                AudioCodec.PCM_16 -> PhoneMicProtocol.FLAG_CODEC_PCM16
-              }
 
           val packet =
             encryptPacket(
               cipher = cipher,
-              type = PacketType.AUDIO_FRAME,
-              baseFlags = flags,
-              sequence = frame.sequence,
+              type = MessageType.AUDIO_FRAME,
+              baseFlags = PhoneMicProtocol.FLAG_AUDIO,
+              sequence = encryptedTxSeq.incrementAndGet(),
+              timestampUs = frame.timestampMicros,
               plaintext = payload,
             )
 
@@ -581,25 +659,34 @@ class ConnectionManager(
       }
   }
 
-  private fun startHeartbeat(session: TransportSession, endpoint: ReceiverEndpoint) {
+  private fun startHeartbeat(
+    session: TransportSession,
+    endpoint: ReceiverEndpoint,
+    cipher: SessionCrypto.SessionCipher,
+  ) {
     heartbeatJob?.cancel()
     heartbeatJob =
       scope.launch {
         while (isActive && session.isOpen) {
-          val pingId = pingCounter.incrementAndGet()
           val clientMicros = System.nanoTime() / 1_000L
-          lastPingSentNanos = System.nanoTime()
-          val cipher = activeCipher ?: break
-          val pingPacket =
+          val hb =
+            HeartbeatMsg(
+              sentAtUs = clientMicros,
+              bufferFillMs = (audioEngine.bufferSnapshot.value.queuedFrames * 20),
+              packetsReceived = framesSentCount,
+              packetsLost = framesDroppedCount,
+            )
+          val packet =
             encryptPacket(
               cipher = cipher,
-              type = PacketType.PING,
-              baseFlags = 0,
-              sequence = controlSeq.incrementAndGet(),
-              plaintext = PingPayload(pingId, clientMicros).encode(),
+              type = MessageType.HEARTBEAT,
+              baseFlags = PhoneMicProtocol.FLAG_CONTROL,
+              sequence = encryptedTxSeq.incrementAndGet(),
+              timestampUs = clientMicros,
+              plaintext = Phm1Json.encodeEnvelope("heartbeat", hb),
             )
           try {
-            session.sendControlPacket(pingPacket)
+            session.sendControlPacket(packet)
           } catch (e: Exception) {
             if (!userDisconnected) {
               handleConnectionDrop(endpoint, e.message ?: "Heartbeat failed", 1)
@@ -611,23 +698,24 @@ class ConnectionManager(
       }
   }
 
-  private fun handlePongPacket(packet: ProtocolPacket) {
+  private fun handleHeartbeatAck(packet: ProtocolPacket) {
     runCatching {
-      val cipher = activeCipher ?: throw SecurityException("PONG without active cipher")
+      val cipher = activeCipher ?: throw SecurityException("HEARTBEAT_ACK without active cipher")
       val decrypted = decryptPacket(cipher, packet)
-      val pong = PongPayload.decode(decrypted)
+      val env = Phm1Json.decodeEnvelope(decrypted)
+      val ack = Phm1Json.decodeBody<HeartbeatAckMsg>(env)
       val nowMicros = System.nanoTime() / 1_000L
-      val rttMs = ((nowMicros - pong.clientTimestampMicros).coerceAtLeast(0L)) / 1_000.0
+      val rttMs = ((nowMicros - ack.echoedSentAtUs).coerceAtLeast(0L)) / 1_000.0
       val prev = previousRttMs
       val jitterMs =
-        if (prev == null) 0.0 else (diagnostics.telemetry.value.jitterMs * 0.75) + (abs(rttMs - prev) * 0.25)
+        if (prev == null) 0.0
+        else (diagnostics.telemetry.value.jitterMs * 0.75) + (abs(rttMs - prev) * 0.25)
       previousRttMs = rttMs
       diagnostics.updateTelemetry {
         it.copy(
           rttMs = rttMs,
           jitterMs = jitterMs,
-          receiverQueueDepth = pong.receiverQueueDepthFrames,
-          receiverDroppedFrames = pong.receiverDroppedFrames,
+          receiverDroppedFrames = ack.underruns,
         )
       }
     }
@@ -636,16 +724,16 @@ class ConnectionManager(
   suspend fun sendMuteControl(muted: Boolean) {
     val session = activeSession ?: return
     val cipher = activeCipher ?: return
-    if (!session.isOpen) return
-    val cmd = if (muted) ControlCommand.SET_MUTED else ControlCommand.SET_UNMUTED
+    if (!session.isOpen || !encryptionActive) return
     runCatching {
       session.sendControlPacket(
         encryptPacket(
           cipher = cipher,
-          type = PacketType.CONTROL,
-          baseFlags = 0,
-          sequence = controlSeq.incrementAndGet(),
-          plaintext = ControlPayload(cmd).encode(),
+          type = MessageType.MUTE_STATE,
+          baseFlags = PhoneMicProtocol.FLAG_CONTROL,
+          sequence = encryptedTxSeq.incrementAndGet(),
+          timestampUs = System.nanoTime() / 1_000L,
+          plaintext = Phm1Json.encodeEnvelope("mute_state", MuteStateMsg(muted = muted)),
         )
       )
     }
@@ -654,21 +742,31 @@ class ConnectionManager(
   suspend fun notifyAudioReconfigured(config: AudioConfig) {
     val session = activeSession ?: return
     val cipher = activeCipher ?: return
-    if (!session.isOpen) return
+    if (!session.isOpen || !encryptionActive) return
+    val neg =
+      SessionNegotiateMsg(
+        desiredAudio =
+          Phm1AudioFormatSpec(
+            codec = if (config.preferredCodec == AudioCodec.OPUS) "opus" else "pcm16",
+            sampleRateHz = config.sampleRate.hz,
+            channels = config.channelCount,
+            frameDurationMs = config.frameDurationMs.ms,
+            bitrateBps = config.opusBitrate.bps,
+            inbandFec = true,
+            dtx = false,
+          ),
+        targetJitterMs = 20,
+        preferredTransport = transportWireName(session.transportType),
+      )
     runCatching {
       session.sendControlPacket(
         encryptPacket(
           cipher = cipher,
-          type = PacketType.CONTROL,
-          baseFlags = 0,
-          sequence = controlSeq.incrementAndGet(),
-          plaintext =
-            ControlPayload(
-                ControlCommand.RECONFIGURE_AUDIO,
-                config.sampleRate.hz,
-                config.opusBitrate.bps,
-              )
-              .encode(),
+          type = MessageType.SESSION_NEGOTIATE,
+          baseFlags = PhoneMicProtocol.FLAG_CONTROL,
+          sequence = encryptedTxSeq.incrementAndGet(),
+          timestampUs = System.nanoTime() / 1_000L,
+          plaintext = Phm1Json.encodeEnvelope("session_negotiate", neg),
         )
       )
     }
@@ -718,24 +816,19 @@ class ConnectionManager(
       if (session.isOpen) {
         runCatching {
           val cipher = activeCipher
-          val byePacket =
-            if (cipher != null) {
+          if (cipher != null && encryptionActive) {
+            session.sendControlPacket(
               encryptPacket(
                 cipher = cipher,
-                type = PacketType.BYE,
-                baseFlags = 0,
-                sequence = controlSeq.incrementAndGet(),
-                plaintext = ByteArray(0),
+                type = MessageType.DISCONNECT,
+                baseFlags = PhoneMicProtocol.FLAG_CONTROL,
+                sequence = encryptedTxSeq.incrementAndGet(),
+                timestampUs = System.nanoTime() / 1_000L,
+                plaintext =
+                  Phm1Json.encodeEnvelope("disconnect", DisconnectNoticeMsg("user disconnected")),
               )
-            } else {
-              ProtocolPacket(
-                type = PacketType.BYE,
-                flags = 0,
-                sequence = controlSeq.incrementAndGet(),
-                payload = ByteArray(0),
-              )
-            }
-          session.sendControlPacket(byePacket)
+            )
+          }
         }
       }
     }
@@ -747,18 +840,20 @@ class ConnectionManager(
 
   private fun encryptPacket(
     cipher: SessionCrypto.SessionCipher,
-    type: PacketType,
+    type: MessageType,
     baseFlags: Int,
     sequence: Long,
+    timestampUs: Long,
     plaintext: ByteArray,
   ): ProtocolPacket {
-    val flags = baseFlags or com.t273.mic.protocol.PhoneMicProtocol.FLAG_ENCRYPTED
+    val flags = baseFlags or PhoneMicProtocol.FLAG_ENCRYPTED
     val headerAad =
       ProtocolPacket(
           type = type,
           flags = flags,
           sequence = sequence,
-          payload = ByteArray(plaintext.size + GCM_TAG_BYTES),
+          timestampUs = timestampUs,
+          payload = ByteArray(plaintext.size + POLY1305_TAG_BYTES),
         )
         .encodeHeader()
     val encryptedBytes = cipher.encrypt(sequence, plaintext, headerAad)
@@ -766,6 +861,7 @@ class ConnectionManager(
       type = type,
       flags = flags,
       sequence = sequence,
+      timestampUs = timestampUs,
       payload = encryptedBytes,
     )
   }
@@ -788,12 +884,13 @@ class ConnectionManager(
     sessionJob?.cancel()
     sessionJob = null
     activeCipher = null
+    encryptionActive = false
     runCatching { activeSession?.close() }
     activeSession = null
   }
 
   companion object {
     const val HANDSHAKE_TIMEOUT_MS = 10_000L
-    private const val GCM_TAG_BYTES = 16
+    private const val POLY1305_TAG_BYTES = 16
   }
 }

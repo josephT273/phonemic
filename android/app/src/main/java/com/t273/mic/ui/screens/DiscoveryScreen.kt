@@ -181,7 +181,7 @@ fun DiscoveryScreen(
         }
       }
     } else {
-      items(state.discoveredEndpoints, key = { it.id }) { endpoint ->
+      items(state.discoveredEndpoints, key = { "discovered_${it.id}" }) { endpoint ->
         StudioCard {
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -252,7 +252,7 @@ fun DiscoveryScreen(
         }
       }
     } else {
-      items(state.pairedReceivers, key = { it.id }) { paired ->
+      items(state.pairedReceivers, key = { "paired_${it.id}" }) { paired ->
         StudioCard {
           Row(
             modifier = Modifier.fillMaxWidth(),

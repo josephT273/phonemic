@@ -11,9 +11,15 @@ import com.t273.mic.core.model.TransportCapability
 import com.t273.mic.core.model.TransportSupportStatus
 import com.t273.mic.core.model.TransportType
 import com.t273.mic.diagnostics.DiagnosticsRecorder
+import com.t273.mic.protocol.DiscoveryBeaconMsg
+import com.t273.mic.protocol.DiscoveryResponseMsg
+import com.t273.mic.protocol.MessageType
+import com.t273.mic.protocol.Phm1Json
+import com.t273.mic.protocol.PhoneMicProtocol
 import com.t273.mic.protocol.ProtocolPacket
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
+import java.util.UUID
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.DatagramPacket
@@ -65,6 +71,8 @@ class WifiAudioTransport(
 
   private var discoveryListener: NsdManager.DiscoveryListener? = null
   private val discoveryLock = Any()
+  private var udpDiscoveryJob: kotlinx.coroutines.Job? = null
+  private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   override fun refreshCapability() {
     _capability.value = buildCapability()
@@ -138,10 +146,13 @@ class WifiAudioTransport(
         }
       discoveryListener = listener
       acquireMulticastLock()
+      startUdpDiscoveryLoop()
       try {
         manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
       } catch (e: Exception) {
         discoveryListener = null
+        udpDiscoveryJob?.cancel()
+        udpDiscoveryJob = null
         releaseMulticastLock()
         diagnostics.warn("Wi-Fi", "Could not start mDNS discovery", e.message)
       }
@@ -190,6 +201,8 @@ class WifiAudioTransport(
     val manager = nsdManager
     val listener =
       synchronized(discoveryLock) {
+        udpDiscoveryJob?.cancel()
+        udpDiscoveryJob = null
         val current = discoveryListener
         discoveryListener = null
         releaseMulticastLock()
@@ -198,6 +211,103 @@ class WifiAudioTransport(
     try {
       manager?.stopServiceDiscovery(listener)
     } catch (_: Exception) {}
+  }
+
+  private fun startUdpDiscoveryLoop() {
+    udpDiscoveryJob?.cancel()
+    udpDiscoveryJob =
+      discoveryScope.launch {
+        var sock: DatagramSocket? = null
+        try {
+          sock = DatagramSocket().apply {
+            broadcast = true
+            soTimeout = 1_000
+          }
+          val beacon =
+            DiscoveryBeaconMsg(
+              deviceId = UUID.randomUUID().toString(),
+              deviceName = android.os.Build.MODEL ?: "Android",
+              identityPubkeyHex = "",
+            )
+          val payload = Phm1Json.encodeEnvelope("discovery_beacon", beacon)
+          val frame =
+            ProtocolPacket(
+                type = MessageType.DISCOVERY_BEACON,
+                flags = PhoneMicProtocol.FLAG_CONTROL,
+                sequence = 1L,
+                payload = payload,
+              )
+              .encodeFrame()
+          val bcastTargets = collectBroadcastAddresses()
+          val recvBuf = ByteArray(8192)
+          var lastBeaconMs = 0L
+          while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true) {
+            val now = System.currentTimeMillis()
+            if (now - lastBeaconMs >= 1_500L) {
+              lastBeaconMs = now
+              for (target in bcastTargets) {
+                runCatching {
+                  sock.send(
+                    DatagramPacket(frame, frame.size, target, PhoneMicProtocol.DISCOVERY_PORT)
+                  )
+                }
+              }
+            }
+            val dp = DatagramPacket(recvBuf, recvBuf.size)
+            try {
+              sock.receive(dp)
+              val pkt = ProtocolPacket.decodeFrame(dp.data.copyOfRange(0, dp.length))
+              if (pkt.type == MessageType.DISCOVERY_RESPONSE) {
+                val env = Phm1Json.decodeEnvelope(pkt.payload)
+                if (env.type == "discovery_response") {
+                  val resp = Phm1Json.decodeBody<DiscoveryResponseMsg>(env)
+                  val host = dp.address?.hostAddress ?: continue
+                  val port = resp.listenPort.takeIf { it > 0 } ?: PhoneMicProtocol.DEFAULT_PORT
+                  val endpoint =
+                    ReceiverEndpoint(
+                      id = resp.receiverId,
+                      name = resp.receiverName,
+                      transportType = TransportType.WIFI,
+                      host = host,
+                      port = port,
+                      lastSeenEpochMs = System.currentTimeMillis(),
+                    )
+                  _discoveredEndpoints.value =
+                    (_discoveredEndpoints.value.filterNot { it.id == endpoint.id } + endpoint)
+                  diagnostics.info(
+                    "Wi-Fi",
+                    "PHM1 UDP discovered ${resp.receiverName} at $host:$port",
+                  )
+                }
+              }
+            } catch (_: java.net.SocketTimeoutException) {
+              // continue loop
+            } catch (_: Exception) {
+              // ignore malformed packets
+            }
+          }
+        } catch (e: Exception) {
+          diagnostics.warn("Wi-Fi", "UDP discovery loop ended", e.message)
+        } finally {
+          runCatching { sock?.close() }
+        }
+      }
+  }
+
+  private fun collectBroadcastAddresses(): List<InetAddress> {
+    val out = mutableListOf<InetAddress>()
+    runCatching {
+      val interfaces = NetworkInterface.getNetworkInterfaces()
+      while (interfaces != null && interfaces.hasMoreElements()) {
+        val iface = interfaces.nextElement()
+        if (!iface.isUp || iface.isLoopback) continue
+        for (ia in iface.interfaceAddresses) {
+          ia.broadcast?.let { out.add(it) }
+        }
+      }
+    }
+    runCatching { out.add(InetAddress.getByName("255.255.255.255")) }
+    return out.distinct()
   }
 
   private fun acquireMulticastLock() {
@@ -345,14 +455,6 @@ private class WifiTransportSession(
       try {
         while (openFlag.get() && !socket.isClosed) {
           val packet = ProtocolPacket.readFromStream(input)
-          if (packet.type == com.t273.mic.protocol.PacketType.HELLO_ACK) {
-            runCatching {
-              val ack = com.t273.mic.protocol.HelloAckPayload.decode(packet.payload)
-              if (ack.udpAudioPort in 1..65535 && udpSocket != null) {
-                udpAudioPort = ack.udpAudioPort
-              }
-            }
-          }
           _incomingPackets.emit(packet)
         }
       } catch (e: Exception) {
@@ -377,7 +479,7 @@ private class WifiTransportSession(
     val udp = udpSocket
     if (udp != null && activeUdpPort > 0 && !udp.isClosed) {
       withContext(Dispatchers.IO) {
-        val bytes = packet.encode()
+        val bytes = packet.encodeFrame()
         udp.send(DatagramPacket(bytes, bytes.size, remoteAddress, activeUdpPort))
       }
     } else {

@@ -13,24 +13,32 @@ import com.t273.mic.core.model.TransportSelectionMode
 import com.t273.mic.core.model.TransportSupportStatus
 import com.t273.mic.core.model.TransportType
 import com.t273.mic.diagnostics.InMemoryDiagnosticsRecorder
-import com.t273.mic.protocol.AudioFramePayload
-import com.t273.mic.protocol.AuthProofPayload
-import com.t273.mic.protocol.AuthResultPayload
-import com.t273.mic.protocol.HelloAckPayload
-import com.t273.mic.protocol.HelloPayload
-import com.t273.mic.protocol.PacketType
-import com.t273.mic.protocol.PairRequestPayload
-import com.t273.mic.protocol.PairResponsePayload
-import com.t273.mic.protocol.PingPayload
-import com.t273.mic.protocol.PongPayload
+import com.t273.mic.protocol.AudioPacketPayload
+import com.t273.mic.protocol.AuthChallengeMsg
+import com.t273.mic.protocol.AuthResponseMsg
+import com.t273.mic.protocol.ClientHelloMsg
+import com.t273.mic.protocol.DisconnectNoticeMsg
+import com.t273.mic.protocol.HeartbeatAckMsg
+import com.t273.mic.protocol.HeartbeatMsg
+import com.t273.mic.protocol.MessageType
+import com.t273.mic.protocol.PairChallengeMsg
+import com.t273.mic.protocol.PairConfirmMsg
+import com.t273.mic.protocol.PairRequestMsg
+import com.t273.mic.protocol.Phm1Json
+import com.t273.mic.protocol.PhoneMicProtocol
 import com.t273.mic.protocol.ProtocolPacket
+import com.t273.mic.protocol.ServerHelloMsg
+import com.t273.mic.protocol.SessionAcceptMsg
+import com.t273.mic.protocol.SessionNegotiateMsg
 import com.t273.mic.security.InMemoryPairingTokenStore
 import com.t273.mic.security.SessionCrypto
 import com.t273.mic.settings.InMemorySettingsRepository
 import com.t273.mic.settings.PhoneMicSettings
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,11 +58,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * Integration tests using a SimulatedPhoneMicReceiver that speaks the full PMIC v1 binary
- * protocol, ECDH key exchange, pairing token issuance, HMAC challenge-response, AES-GCM audio
- * frame decryption, PING/PONG RTT, and session drop/reconnection.
- */
 class ConnectionIntegrationTest {
 
   private class FakeAudioCaptureEngine : AudioCaptureEngine {
@@ -111,8 +114,9 @@ class ConnectionIntegrationTest {
 
     val receivedAudioPayloads = mutableListOf<ByteArray>()
     var activeSession: SimulatedSession? = null
-    var nextSessionPlaintextAuth = false
-    private val issuedTokens = mutableMapOf<String, ByteArray>()
+    var nextSessionPlaintextSessionAccept = false
+    private val serverIdentity = SessionCrypto.IdentityKeyPair.generate()
+    private val trustedPeers = mutableMapOf<String, String>()
 
     override fun refreshCapability() = Unit
 
@@ -122,9 +126,8 @@ class ConnectionIntegrationTest {
 
     override suspend fun connect(endpoint: ReceiverEndpoint): TransportSession {
       val session =
-        SimulatedSession(type, endpoint, issuedTokens, receivedAudioPayloads).apply {
-          rejectAuthInPlaintext = nextSessionPlaintextAuth
-        }
+        SimulatedSession(type, endpoint, serverIdentity, trustedPeers, receivedAudioPayloads)
+          .apply { rejectSessionAcceptInPlaintext = nextSessionPlaintextSessionAccept }
       activeSession = session
       return session
     }
@@ -133,17 +136,18 @@ class ConnectionIntegrationTest {
   private class SimulatedSession(
     override val transportType: TransportType,
     override val endpoint: ReceiverEndpoint,
-    private val issuedTokens: MutableMap<String, ByteArray>,
+    private val serverIdentity: SessionCrypto.IdentityKeyPair,
+    private val trustedPeers: MutableMap<String, String>,
     private val receivedAudioPayloads: MutableList<ByteArray>,
   ) : TransportSession {
     private val openFlag = AtomicBoolean(true)
     override val isOpen: Boolean
       get() = openFlag.get()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val _incoming = kotlinx.coroutines.channels.Channel<ProtocolPacket>(
-      kotlinx.coroutines.channels.Channel.UNLIMITED
-    )
+    private val _incoming =
+      kotlinx.coroutines.channels.Channel<ProtocolPacket>(
+        kotlinx.coroutines.channels.Channel.UNLIMITED
+      )
     override val incomingPackets: Flow<ProtocolPacket> =
       kotlinx.coroutines.flow.flow {
         for (pkt in _incoming) {
@@ -151,18 +155,24 @@ class ConnectionIntegrationTest {
         }
       }
 
-    private val serverKeyPair = SessionCrypto.generateEphemeralKeyPair()
-    private val serverNonce = SessionCrypto.randomBytes(16)
-    private var clientNonce: ByteArray = ByteArray(0)
+    private val serverEph = SessionCrypto.EphemeralExchange.create()
+    private val serverNonce = SessionCrypto.randomBytes(32)
+    private val serverNonceHex = SessionCrypto.bytesToHex(serverNonce)
     private var cipher: SessionCrypto.SessionCipher? = null
+    private var sasCode: String = ""
+    private var challengeNonceHex: String = ""
+    private var authNonceHex: String = ""
     private var clientId: String = ""
+    private val txSeq = AtomicLong(0L)
+    var rejectSessionAcceptInPlaintext = false
 
-    private fun encryptWithAad(type: PacketType, sequence: Long, plaintext: ByteArray): ProtocolPacket {
-      val flags = com.t273.mic.protocol.PhoneMicProtocol.FLAG_ENCRYPTED
+    private fun encryptWithAad(type: MessageType, plaintext: ByteArray): ProtocolPacket {
+      val seq = txSeq.incrementAndGet()
+      val flags = PhoneMicProtocol.FLAG_CONTROL or PhoneMicProtocol.FLAG_ENCRYPTED
       val aad =
-        ProtocolPacket(type, flags, sequence, ByteArray(plaintext.size + 16)).encodeHeader()
-      val ct = cipher!!.encrypt(sequence, plaintext, aad)
-      return ProtocolPacket(type, flags, sequence, ct)
+        ProtocolPacket(type, flags, seq, ByteArray(plaintext.size + 16)).encodeHeader()
+      val ct = cipher!!.encrypt(seq, plaintext, aad)
+      return ProtocolPacket(type, flags, seq, ct)
     }
 
     private fun decryptWithAad(packet: ProtocolPacket): ByteArray {
@@ -170,78 +180,136 @@ class ConnectionIntegrationTest {
       return cipher!!.decrypt(packet.sequence, packet.payload, packet.encodeHeader())
     }
 
-    var rejectAuthInPlaintext = false
-
     override suspend fun sendControlPacket(packet: ProtocolPacket) {
       when (packet.type) {
-        PacketType.HELLO -> {
-          val hello = HelloPayload.decode(packet.payload)
-          clientId = hello.clientId
-          clientNonce = hello.clientNonce
-          val shared =
-            SessionCrypto.computeSharedSecret(serverKeyPair.private, hello.clientPublicKeyDer)
-          cipher = SessionCrypto.deriveSessionKey(shared, clientNonce, serverNonce)
+        MessageType.CLIENT_HELLO -> {
+          val hello = Phm1Json.decodeBody<ClientHelloMsg>(Phm1Json.decodeEnvelope(packet.payload))
+          clientId = hello.deviceId
+          val clientNonce = SessionCrypto.hexToBytes(hello.clientNonceHex)
+          val keys = serverEph.complete(hello.ephemeralX25519Hex, clientNonce, serverNonce, true)
+          sasCode = keys.sasCode
+          cipher = SessionCrypto.SessionCipher(keys, receiverIsServer = true)
+          val paired = trustedPeers.containsKey(clientId)
 
-          val needsPair = !issuedTokens.containsKey(clientId)
-          val ack =
-            HelloAckPayload(
+          val sh =
+            ServerHelloMsg(
               receiverId = endpoint.id,
               receiverName = endpoint.name,
-              acceptedCodec = AudioCodec.OPUS,
-              acceptedSampleRateHz = hello.sampleRateHz,
-              pairingRequired = needsPair,
-              udpAudioPort = 0,
-              receiverPublicKeyDer = serverKeyPair.public.encoded,
-              receiverNonce = serverNonce,
+              osFamily = "linux",
+              transport = hello.transport,
+              identityPubkeyHex = serverIdentity.publicKeyHex,
+              ephemeralX25519Hex = serverEph.publicHex,
+              serverNonceHex = serverNonceHex,
+              paired = paired,
             )
-          _incoming.send(ProtocolPacket(PacketType.HELLO_ACK, 0, 1, ack.encode()))
-        }
-        PacketType.PAIR_REQUEST -> {
-          PairRequestPayload.decode(decryptWithAad(packet))
-          val token = SessionCrypto.generatePairingToken()
-          issuedTokens[clientId] = token
-          val resp = PairResponsePayload(accepted = true, pairingToken = token).encode()
-          _incoming.send(encryptWithAad(PacketType.PAIR_RESPONSE, 2L, resp))
-        }
-        PacketType.AUTH_PROOF -> {
-          val auth = AuthProofPayload.decode(decryptWithAad(packet))
-          val expectedToken = issuedTokens[auth.clientId]
-          val ok =
-            expectedToken != null &&
-              SessionCrypto.verifyAuthProof(
-                expectedToken,
-                auth.clientId,
-                clientNonce,
-                serverNonce,
-                auth.hmacProof,
-              )
-          val authBody = AuthResultPayload(ok).encode()
-          if (rejectAuthInPlaintext) {
-            _incoming.send(ProtocolPacket(PacketType.AUTH_RESULT, 0, 3L, authBody))
-          } else {
-            _incoming.send(encryptWithAad(PacketType.AUTH_RESULT, 3L, authBody))
+          _incoming.send(
+            ProtocolPacket(
+              MessageType.SERVER_HELLO,
+              PhoneMicProtocol.FLAG_CONTROL,
+              txSeq.incrementAndGet(),
+              payload = Phm1Json.encodeEnvelope("server_hello", sh),
+            )
+          )
+
+          if (paired) {
+            sendAuthChallenge()
           }
         }
-        PacketType.PING -> {
-          val ping = PingPayload.decode(decryptWithAad(packet))
-          val pong = PongPayload(ping.pingId, ping.clientTimestampMicros, 1, 0L)
-          _incoming.send(encryptWithAad(PacketType.PONG, 4L, pong.encode()))
+        MessageType.PAIR_REQUEST -> {
+          val req = Phm1Json.decodeBody<PairRequestMsg>(Phm1Json.decodeEnvelope(packet.payload))
+          val msg = "${req.deviceId}:${req.deviceName}:$serverNonceHex".toByteArray()
+          assertTrue(SessionCrypto.verifySignatureHex(req.identityPubkeyHex, msg, req.signatureHex))
+          trustedPeers[req.deviceId] = req.identityPubkeyHex
+          challengeNonceHex = SessionCrypto.randomHex32()
+          val pc = PairChallengeMsg(challengeNonceHex, sasCode, 60L)
+          _incoming.send(
+            ProtocolPacket(
+              MessageType.PAIR_CHALLENGE,
+              PhoneMicProtocol.FLAG_CONTROL,
+              txSeq.incrementAndGet(),
+              payload = Phm1Json.encodeEnvelope("pair_challenge", pc),
+            )
+          )
+        }
+        MessageType.PAIR_CONFIRM -> {
+          val conf = Phm1Json.decodeBody<PairConfirmMsg>(Phm1Json.decodeEnvelope(packet.payload))
+          assertTrue(conf.userConfirmed)
+          assertEquals(challengeNonceHex, conf.challengeNonceHex)
+          val pk = trustedPeers[conf.deviceId]!!
+          assertTrue(
+            SessionCrypto.verifySignatureHex(pk, challengeNonceHex.toByteArray(), conf.signatureHex)
+          )
+          sendAuthChallenge()
+        }
+        MessageType.AUTH_RESPONSE -> {
+          val resp = Phm1Json.decodeBody<AuthResponseMsg>(Phm1Json.decodeEnvelope(packet.payload))
+          val pk = trustedPeers[resp.deviceId]!!
+          val authMsg = "$authNonceHex:$serverNonceHex".toByteArray()
+          assertTrue(SessionCrypto.verifySignatureHex(pk, authMsg, resp.signatureHex))
+        }
+        MessageType.SESSION_NEGOTIATE -> {
+          val neg =
+            Phm1Json.decodeBody<SessionNegotiateMsg>(Phm1Json.decodeEnvelope(decryptWithAad(packet)))
+          val accept =
+            SessionAcceptMsg(
+              negotiatedAudio = neg.desiredAudio,
+              targetJitterMs = neg.targetJitterMs,
+              activeTransport = neg.preferredTransport,
+              sessionId = UUID.randomUUID().toString(),
+            )
+          val bytes = Phm1Json.encodeEnvelope("session_accept", accept)
+          if (rejectSessionAcceptInPlaintext) {
+            _incoming.send(
+              ProtocolPacket(
+                MessageType.SESSION_ACCEPT,
+                PhoneMicProtocol.FLAG_CONTROL,
+                txSeq.incrementAndGet(),
+                payload = bytes,
+              )
+            )
+          } else {
+            _incoming.send(encryptWithAad(MessageType.SESSION_ACCEPT, bytes))
+          }
+        }
+        MessageType.HEARTBEAT -> {
+          val hb = Phm1Json.decodeBody<HeartbeatMsg>(Phm1Json.decodeEnvelope(decryptWithAad(packet)))
+          val ack = HeartbeatAckMsg(hb.sentAtUs, hb.sentAtUs + 100, 2, 0L)
+          _incoming.send(
+            encryptWithAad(MessageType.HEARTBEAT_ACK, Phm1Json.encodeEnvelope("heartbeat_ack", ack))
+          )
         }
         else -> Unit
       }
     }
 
+    private suspend fun sendAuthChallenge() {
+      authNonceHex = SessionCrypto.randomHex32()
+      _incoming.send(
+        ProtocolPacket(
+          MessageType.AUTH_CHALLENGE,
+          PhoneMicProtocol.FLAG_CONTROL,
+          txSeq.incrementAndGet(),
+          payload = Phm1Json.encodeEnvelope("auth_challenge", AuthChallengeMsg(authNonceHex)),
+        )
+      )
+    }
+
     override suspend fun sendAudioPacket(packet: ProtocolPacket) {
       val decrypted = decryptWithAad(packet)
-      val frame = AudioFramePayload.decode(decrypted)
+      val frame = AudioPacketPayload.decode(decrypted)
       synchronized(receivedAudioPayloads) {
-        receivedAudioPayloads.add(frame.audioBytes)
+        receivedAudioPayloads.add(frame.data)
       }
     }
 
     suspend fun simulateUnexpectedDrop() {
       openFlag.set(false)
-      _incoming.send(encryptWithAad(PacketType.BYE, 99L, ByteArray(0)))
+      _incoming.send(
+        encryptWithAad(
+          MessageType.DISCONNECT,
+          Phm1Json.encodeEnvelope("disconnect", DisconnectNoticeMsg("simulated drop")),
+        )
+      )
     }
 
     override suspend fun close() {
@@ -279,7 +347,7 @@ class ConnectionIntegrationTest {
   }
 
   @Test
-  fun `full pairing encrypted streaming and automatic reconnection against simulated receiver`() =
+  fun `PHM1 pairing, encrypted audio, and automatic reconnection work end-to-end`() =
     runBlocking {
       val wifiEp =
         ReceiverEndpoint("rx-studio", "Studio PC", TransportType.WIFI, host = "192.168.1.55")
@@ -308,8 +376,8 @@ class ConnectionIntegrationTest {
           manager.connectionState.first { it is ConnectionState.PairingRequired }
         } as ConnectionState.PairingRequired
       assertEquals(6, pairingState.verificationCode.length)
-      // SEC-07: SAS verification code must never be written to diagnostics logs
-      val loggedText = diagnostics.logs.value.joinToString("\n") { "${it.message} ${it.detail.orEmpty()}" }
+      val loggedText =
+        diagnostics.logs.value.joinToString("\n") { "${it.message} ${it.detail.orEmpty()}" }
       assertTrue("SAS code leaked into logs", !loggedText.contains(pairingState.verificationCode))
 
       manager.confirmPairing()
@@ -330,7 +398,6 @@ class ConnectionIntegrationTest {
       assertEquals(1, wifiTransport.receivedAudioPayloads.size)
       assertArrayEquals(testAudio, wifiTransport.receivedAudioPayloads.first())
 
-      // Simulate unexpected drop and verify automatic reconnection via saved HMAC token
       wifiTransport.activeSession?.simulateUnexpectedDrop()
       val reconnected =
         withTimeout(5_000) {
@@ -343,7 +410,7 @@ class ConnectionIntegrationTest {
     }
 
   @Test
-  fun `plaintext AUTH_RESULT is rejected during reconnect`() =
+  fun `plaintext SESSION_ACCEPT is rejected`() =
     runBlocking {
       val wifiEp =
         ReceiverEndpoint("rx-sec", "Sec PC", TransportType.WIFI, host = "192.168.1.56")
@@ -351,7 +418,8 @@ class ConnectionIntegrationTest {
         SimulatedTransport(TransportType.WIFI, TransportSupportStatus.AVAILABLE, listOf(wifiEp))
       val tokenStore = InMemoryPairingTokenStore()
       val settingsRepo = InMemorySettingsRepository()
-      val diagnostics = InMemoryDiagnosticsRecorder()
+      settingsRepo.updateTransportSettings { it.copy(autoReconnect = false) }
+      wifiTransport.nextSessionPlaintextSessionAccept = true
 
       val manager =
         ConnectionManager(
@@ -359,23 +427,18 @@ class ConnectionIntegrationTest {
           tokenStore = tokenStore,
           settingsRepository = settingsRepo,
           audioEngine = FakeAudioCaptureEngine(),
-          diagnostics = diagnostics,
+          diagnostics = InMemoryDiagnosticsRecorder(),
           clientDisplayName = "Pixel Sec",
           ioDispatcher = Dispatchers.Default,
         )
 
-      // Pair once legitimately
-      val pairJob = launch { manager.connect(wifiEp) }
+      val connectJob = launch { manager.connect(wifiEp) }
       withTimeout(3_000) { manager.connectionState.first { it is ConnectionState.PairingRequired } }
       manager.confirmPairing()
-      pairJob.join()
-      withTimeout(3_000) { manager.connectionState.first { it is ConnectionState.Connected } }
-      manager.disconnect()
-
-      // Now inject plaintext AUTH_RESULT on reconnect
-      settingsRepo.updateTransportSettings { it.copy(autoReconnect = false) }
-      wifiTransport.nextSessionPlaintextAuth = true
-      val ok = manager.connect(wifiEp)
-      assertTrue("Plaintext AUTH_RESULT must fail handshake", !ok)
+      connectJob.join()
+      assertTrue(
+        "Plaintext SESSION_ACCEPT must fail handshake",
+        manager.connectionState.value !is ConnectionState.Connected,
+      )
     }
 }
