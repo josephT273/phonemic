@@ -150,13 +150,13 @@ class ConnectionManager(
         }
     }
     refreshDiscoveredSnapshot()
-    if (_connectionState.value is ConnectionState.Discovering) {
-      _connectionState.value = ConnectionState.Disconnected
-    }
   }
 
   suspend fun stopDiscovery() {
     transports.forEach { runCatching { it.stopDiscovery() } }
+    if (_connectionState.value is ConnectionState.Discovering) {
+      _connectionState.value = ConnectionState.Disconnected
+    }
   }
 
   fun selectEndpointByPriority(

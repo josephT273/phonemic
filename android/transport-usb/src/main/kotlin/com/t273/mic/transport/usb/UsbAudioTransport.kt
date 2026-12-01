@@ -9,6 +9,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.core.content.ContextCompat
 import com.t273.mic.core.model.ReceiverEndpoint
 import com.t273.mic.core.model.TransportCapability
 import com.t273.mic.core.model.TransportSupportStatus
@@ -142,12 +143,12 @@ class UsbAudioTransport(
     if (manager.hasPermission(accessory)) return true
     val flags =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        PendingIntent.FLAG_MUTABLE
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
       } else {
-        0
+        PendingIntent.FLAG_UPDATE_CURRENT
       }
-    val pi =
-      PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION), flags)
+    val permIntent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
+    val pi = PendingIntent.getBroadcast(context, 0, permIntent, flags)
     manager.requestPermission(accessory, pi)
     return false
   }
@@ -262,12 +263,12 @@ class UsbAudioTransport(
         addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
         addAction(ACTION_USB_PERMISSION)
       }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      context.registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-    } else {
-      @Suppress("DEPRECATION")
-      context.registerReceiver(usbReceiver, filter)
-    }
+    ContextCompat.registerReceiver(
+      context,
+      usbReceiver,
+      filter,
+      ContextCompat.RECEIVER_NOT_EXPORTED,
+    )
     receiverRegistered = true
   }
 

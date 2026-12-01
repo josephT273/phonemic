@@ -37,6 +37,7 @@ class MediaCodecOpusEncoder(
 
   private var codec: MediaCodec? = null
   private val fallback = Pcm16FrameEncoder()
+  private val pendingFrames = ArrayDeque<ByteArray>()
 
   override var activeCodec: AudioCodec = AudioCodec.PCM_16
     private set
@@ -98,7 +99,6 @@ class MediaCodecOpusEncoder(
         mc.queueInputBuffer(inIdx, 0, pcmBytes.size, timestampMicros, 0)
       }
       val info = MediaCodec.BufferInfo()
-      var encoded: ByteArray? = null
       var outIdx = mc.dequeueOutputBuffer(info, 2_000)
       while (outIdx >= 0) {
         val outBuf = mc.getOutputBuffer(outIdx)
@@ -106,12 +106,12 @@ class MediaCodecOpusEncoder(
           val chunk = ByteArray(info.size)
           outBuf.position(info.offset)
           outBuf.get(chunk)
-          encoded = chunk
+          pendingFrames.addLast(chunk)
         }
         mc.releaseOutputBuffer(outIdx, false)
         outIdx = mc.dequeueOutputBuffer(info, 0)
       }
-      encoded ?: ByteArray(0)
+      pendingFrames.removeFirstOrNull() ?: ByteArray(0)
     } catch (e: Exception) {
       diagnostics.warn("Audio", "Opus encode error; switching to PCM 16-bit", e.message)
       release()
@@ -120,6 +120,7 @@ class MediaCodecOpusEncoder(
   }
 
   override fun release() {
+    pendingFrames.clear()
     runCatching { codec?.stop() }
     runCatching { codec?.release() }
     codec = null

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import com.t273.mic.core.model.ReceiverEndpoint
 import com.t273.mic.core.model.TransportCapability
 import com.t273.mic.core.model.TransportSupportStatus
@@ -51,6 +52,9 @@ class WifiAudioTransport(
     context.getSystemService(Context.NSD_SERVICE) as? NsdManager
   private val connectivityManager: ConnectivityManager? =
     context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+  private val wifiManager: WifiManager? =
+    context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+  private var multicastLock: WifiManager.MulticastLock? = null
 
   private val _capability = MutableStateFlow(buildCapability())
   override val capability: StateFlow<TransportCapability> = _capability.asStateFlow()
@@ -133,10 +137,12 @@ class WifiAudioTransport(
           }
         }
       discoveryListener = listener
+      acquireMulticastLock()
       try {
         manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
       } catch (e: Exception) {
         discoveryListener = null
+        releaseMulticastLock()
         diagnostics.warn("Wi-Fi", "Could not start mDNS discovery", e.message)
       }
     }
@@ -181,16 +187,39 @@ class WifiAudioTransport(
   }
 
   override suspend fun stopDiscovery() {
-    val manager = nsdManager ?: return
+    val manager = nsdManager
     val listener =
       synchronized(discoveryLock) {
         val current = discoveryListener
         discoveryListener = null
+        releaseMulticastLock()
         current
       } ?: return
     try {
-      manager.stopServiceDiscovery(listener)
+      manager?.stopServiceDiscovery(listener)
     } catch (_: Exception) {}
+  }
+
+  private fun acquireMulticastLock() {
+    runCatching {
+      val lock =
+        multicastLock
+          ?: wifiManager?.createMulticastLock("PhoneMic::MdnsDiscovery")?.apply {
+            setReferenceCounted(false)
+          }
+      multicastLock = lock
+      if (lock?.isHeld == false) {
+        lock.acquire()
+      }
+    }
+  }
+
+  private fun releaseMulticastLock() {
+    runCatching {
+      if (multicastLock?.isHeld == true) {
+        multicastLock?.release()
+      }
+    }
   }
 
   override suspend fun connect(endpoint: ReceiverEndpoint): TransportSession =
