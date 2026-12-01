@@ -20,6 +20,7 @@ dependencies {
   implementation(project(":core"))
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.androidx.core.ktx)
+  implementation(libs.bouncycastle)
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
 }

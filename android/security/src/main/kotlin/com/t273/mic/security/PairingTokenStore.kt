@@ -26,6 +26,8 @@ import org.json.JSONObject
 interface PairingTokenStore {
   val pairedReceivers: StateFlow<List<PairedReceiver>>
 
+  suspend fun getOrCreateIdentityKeyPair(): SessionCrypto.IdentityKeyPair
+
   suspend fun getToken(receiverId: String): ByteArray?
 
   suspend fun savePairedReceiver(receiver: PairedReceiver, pairingToken: ByteArray)
@@ -47,12 +49,48 @@ class KeystorePairingTokenStore(
 ) : PairingTokenStore {
 
   private val storeFile = File(context.filesDir, "phonemic_trusted_receivers.enc")
+  private val identityFile = File(context.filesDir, "phonemic_client_identity.enc")
   private val mutex = Mutex()
   private val _pairedReceivers = MutableStateFlow<List<PairedReceiver>>(emptyList())
   override val pairedReceivers: StateFlow<List<PairedReceiver>> = _pairedReceivers.asStateFlow()
 
   private var entries: MutableMap<String, StoredEntry> = mutableMapOf()
+  private var identityKeyPair: SessionCrypto.IdentityKeyPair? = null
   private var loaded = false
+
+  override suspend fun getOrCreateIdentityKeyPair(): SessionCrypto.IdentityKeyPair =
+    mutex.withLock {
+      identityKeyPair?.let { return@withLock it }
+      val kp =
+        withContext(Dispatchers.IO) {
+          if (identityFile.exists()) {
+            try {
+              val raw = identityFile.readBytes()
+              val buf = ByteBuffer.wrap(raw)
+              val ivLen = buf.int
+              val iv = ByteArray(ivLen).also { buf.get(it) }
+              val ct = ByteArray(buf.remaining()).also { buf.get(it) }
+              val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+              cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
+              val seed = cipher.doFinal(ct)
+              return@withContext SessionCrypto.IdentityKeyPair.fromSeedBytes(seed)
+            } catch (_: Exception) {}
+          }
+          val generated = SessionCrypto.IdentityKeyPair.generate()
+          val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+          cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+          val iv = cipher.iv
+          val ct = cipher.doFinal(generated.seedBytes)
+          val out = ByteBuffer.allocate(4 + iv.size + ct.size)
+          out.putInt(iv.size)
+          out.put(iv)
+          out.put(ct)
+          identityFile.writeBytes(out.array())
+          generated
+        }
+      identityKeyPair = kp
+      kp
+    }
 
   private data class StoredEntry(
     val receiver: PairedReceiver,
@@ -232,6 +270,9 @@ class InMemoryPairingTokenStore : PairingTokenStore {
   override val pairedReceivers: StateFlow<List<PairedReceiver>> = _pairedReceivers.asStateFlow()
   private val tokens = mutableMapOf<String, ByteArray>()
   private val receivers = mutableMapOf<String, PairedReceiver>()
+  private val identity = SessionCrypto.IdentityKeyPair.generate()
+
+  override suspend fun getOrCreateIdentityKeyPair(): SessionCrypto.IdentityKeyPair = identity
 
   override suspend fun getToken(receiverId: String): ByteArray? = tokens[receiverId]?.copyOf()
 

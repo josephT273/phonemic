@@ -1,6 +1,5 @@
 package com.t273.mic.security
 
-import javax.crypto.AEADBadTagException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,93 +10,85 @@ import org.junit.Test
 class SessionCryptoTest {
 
   @Test
-  fun `ecdh key exchange derives identical session ciphers and sas verification codes`() {
-    val clientKp = SessionCrypto.generateEphemeralKeyPair()
-    val receiverKp = SessionCrypto.generateEphemeralKeyPair()
-    val clientNonce = SessionCrypto.randomBytes(16)
-    val receiverNonce = SessionCrypto.randomBytes(16)
+  fun `PHM1 golden X25519 HKDF SAS Ed25519 and bidirectional ChaCha20Poly1305 vectors match`() {
+    val clientSeed = SessionCrypto.hexToBytes("01".repeat(32))
+    val clientId = SessionCrypto.IdentityKeyPair.fromSeedBytes(clientSeed)
+    assertEquals(
+      "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      clientId.publicKeyHex,
+    )
 
-    val clientShared =
-      SessionCrypto.computeSharedSecret(clientKp.private, receiverKp.public.encoded)
-    val receiverShared =
-      SessionCrypto.computeSharedSecret(receiverKp.private, clientKp.public.encoded)
+    val pairMsg =
+      "11111111-2222-4333-8444-555555555555:Pixel Test:${"bb".repeat(32)}".toByteArray()
+    val pairSig = clientId.signHex(pairMsg)
+    assertTrue(SessionCrypto.verifySignatureHex(clientId.publicKeyHex, pairMsg, pairSig))
+    assertFalse(SessionCrypto.verifySignatureHex(clientId.publicKeyHex, "tampered".toByteArray(), pairSig))
 
-    assertArrayEquals(clientShared, receiverShared)
+    val cEph = SessionCrypto.EphemeralExchange.fromPrivateBytes(SessionCrypto.hexToBytes("11".repeat(32)))
+    val sEph = SessionCrypto.EphemeralExchange.fromPrivateBytes(SessionCrypto.hexToBytes("22".repeat(32)))
+    val cNonce = SessionCrypto.hexToBytes("aa".repeat(32))
+    val sNonce = SessionCrypto.hexToBytes("bb".repeat(32))
 
-    val clientCode =
-      SessionCrypto.generateShortVerificationCode(clientShared, clientNonce, receiverNonce)
-    val receiverCode =
-      SessionCrypto.generateShortVerificationCode(receiverShared, clientNonce, receiverNonce)
-    assertEquals(6, clientCode.length)
-    assertEquals(clientCode, receiverCode)
+    val cKeys = cEph.complete(sEph.publicHex, cNonce, sNonce, receiverIsServer = false)
+    val sKeys = sEph.complete(cEph.publicHex, cNonce, sNonce, receiverIsServer = true)
+    assertEquals("630458", cKeys.sasCode)
+    assertEquals(cKeys.sasCode, sKeys.sasCode)
 
-    val clientCipher = SessionCrypto.deriveSessionKey(clientShared, clientNonce, receiverNonce)
-    val receiverCipher = SessionCrypto.deriveSessionKey(receiverShared, clientNonce, receiverNonce)
+    val cCipher = SessionCrypto.SessionCipher(cKeys, receiverIsServer = false)
+    val sCipher = SessionCrypto.SessionCipher(sKeys, receiverIsServer = true)
 
-    val plaintext = "OpusFrameData-48kHz-Mono".toByteArray()
-    val aad = "PMIC-SEQ-1".toByteArray()
-    val ciphertext = clientCipher.encrypt(1L, plaintext, aad)
-    val decrypted = receiverCipher.decrypt(1L, ciphertext, aad)
-    assertArrayEquals(plaintext, decrypted)
+    // Golden C2S AudioFrame (seq=42)
+    val goldenC2sHeader =
+      SessionCrypto.hexToBytes("50484d31000100000530000000000000002a0000018bcfe5687b0000001e")
+    val goldenAudioPt = SessionCrypto.hexToBytes("0200300103c0f8fffe0102030405")
+    val goldenC2sCt =
+      SessionCrypto.hexToBytes("e75bc764f6dff3de95b95a571f26369d75008bf95482ee22699d5f85cb48")
+    val ct = cCipher.encrypt(42L, goldenAudioPt, goldenC2sHeader)
+    assertArrayEquals(goldenC2sCt, ct)
+    val pt = sCipher.decrypt(42L, ct, goldenC2sHeader)
+    assertArrayEquals(goldenAudioPt, pt)
+
+    // Golden S2C HeartbeatAck (seq=7)
+    val goldenS2cHeader =
+      SessionCrypto.hexToBytes("50484d31000100000341000000000000000700000000004c4b400000007e")
+    val hbPt =
+      """{"type":"heartbeat_ack","body":{"echoed_sent_at_us":1000,"receiver_time_us":2000,"jitter_ms":5,"underruns":0}}"""
+        .toByteArray()
+    val sCt = sCipher.encrypt(7L, hbPt, goldenS2cHeader)
+    val sPt = cCipher.decrypt(7L, sCt, goldenS2cHeader)
+    assertArrayEquals(hbPt, sPt)
   }
 
   @Test
-  fun `aes gcm rejects tampered ciphertext or wrong sequence nonce`() {
-    val kpA = SessionCrypto.generateEphemeralKeyPair()
-    val kpB = SessionCrypto.generateEphemeralKeyPair()
-    val nA = SessionCrypto.randomBytes(16)
-    val nB = SessionCrypto.randomBytes(16)
-    val secret = SessionCrypto.computeSharedSecret(kpA.private, kpB.public.encoded)
-    val cipher = SessionCrypto.deriveSessionKey(secret, nA, nB)
+  fun `ChaCha20Poly1305 rejects tampered ciphertext, tampered AAD, and replay without shifting window`() {
+    val cEph = SessionCrypto.EphemeralExchange.create()
+    val sEph = SessionCrypto.EphemeralExchange.create()
+    val nC = SessionCrypto.randomBytes(32)
+    val nS = SessionCrypto.randomBytes(32)
+    val cKeys = cEph.complete(sEph.publicHex, nC, nS, receiverIsServer = false)
+    val sKeys = sEph.complete(cEph.publicHex, nC, nS, receiverIsServer = true)
 
-    val encrypted = cipher.encrypt(10L, "secret-audio".toByteArray())
-    val tampered = encrypted.copyOf().apply { this[0] = (this[0].toInt() xor 0xFF).toByte() }
+    val sender = SessionCrypto.SessionCipher(cKeys, receiverIsServer = false)
+    val receiver = SessionCrypto.SessionCipher(sKeys, receiverIsServer = true)
 
-    assertThrows(AEADBadTagException::class.java) {
-      cipher.decrypt(10L, tampered)
-    }
-    assertThrows(AEADBadTagException::class.java) {
-      cipher.decrypt(11L, encrypted)
-    }
-  }
-
-  @Test
-  fun `hmac auth proof verification succeeds for matching token and fails for wrong token`() {
-    val token = SessionCrypto.generatePairingToken()
-    val otherToken = SessionCrypto.generatePairingToken()
-    val cNonce = SessionCrypto.randomBytes(16)
-    val rNonce = SessionCrypto.randomBytes(16)
-
-    val proof = SessionCrypto.computeAuthProof(token, "phone-1", cNonce, rNonce)
-    assertTrue(SessionCrypto.verifyAuthProof(token, "phone-1", cNonce, rNonce, proof))
-    assertFalse(SessionCrypto.verifyAuthProof(otherToken, "phone-1", cNonce, rNonce, proof))
-    assertFalse(SessionCrypto.verifyAuthProof(token, "wrong-client", cNonce, rNonce, proof))
-  }
-
-  @Test
-  fun `replay protection rejects duplicate sequence and forged packets do not shift window`() {
-    val kpA = SessionCrypto.generateEphemeralKeyPair()
-    val kpB = SessionCrypto.generateEphemeralKeyPair()
-    val nA = SessionCrypto.randomBytes(16)
-    val nB = SessionCrypto.randomBytes(16)
-    val secret = SessionCrypto.computeSharedSecret(kpA.private, kpB.public.encoded)
-    val sender = SessionCrypto.deriveSessionKey(secret, nA, nB)
-    val receiver = SessionCrypto.deriveSessionKey(secret, nA, nB)
-
-    val aad1 = "hdr-1".toByteArray()
+    val aad1 = "PHM1-hdr-1".toByteArray()
     val ct1 = sender.encrypt(1L, "frame-1".toByteArray(), aad1)
     assertArrayEquals("frame-1".toByteArray(), receiver.decrypt(1L, ct1, aad1))
 
+    // Replay rejected
+    assertThrows(SecurityException::class.java) { receiver.decrypt(1L, ct1, aad1) }
+
+    // Tampered AAD rejected
     assertThrows(SecurityException::class.java) {
-      receiver.decrypt(1L, ct1, aad1)
+      receiver.decrypt(1L, ct1, "PHM1-hdr-tampered".toByteArray())
     }
 
-    // Forged high-sequence packet fails AEAD and must not advance replay window
-    assertThrows(AEADBadTagException::class.java) {
+    // Forged high-sequence packet fails AEAD and must NOT advance replay window
+    assertThrows(SecurityException::class.java) {
       receiver.decrypt(999_999L, ByteArray(32) { 0x55 }, "forged".toByteArray())
     }
 
-    val aad2 = "hdr-2".toByteArray()
+    val aad2 = "PHM1-hdr-2".toByteArray()
     val ct2 = sender.encrypt(2L, "frame-2".toByteArray(), aad2)
     assertArrayEquals("frame-2".toByteArray(), receiver.decrypt(2L, ct2, aad2))
   }

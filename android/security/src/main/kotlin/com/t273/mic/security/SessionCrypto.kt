@@ -2,48 +2,36 @@ package com.t273.mic.security
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.KeyFactory
-import java.security.KeyPair
-import java.security.KeyPairGenerator
 import java.security.MessageDigest
-import java.security.PrivateKey
-import java.security.PublicKey
 import java.security.SecureRandom
-import java.security.spec.ECGenParameterSpec
-import java.security.spec.X509EncodedKeySpec
-import javax.crypto.Cipher
-import javax.crypto.KeyAgreement
 import javax.crypto.Mac
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.bouncycastle.crypto.InvalidCipherTextException
+import org.bouncycastle.crypto.agreement.X25519Agreement
+import org.bouncycastle.crypto.modes.ChaCha20Poly1305
+import org.bouncycastle.crypto.params.AEADParameters
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.params.KeyParameter
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
 
 /**
- * Cryptographic primitives for PhoneMic session establishment, pairing proof, and frame encryption:
- * - Ephemeral ECDH (secp256r1 / P-256) key exchange
- * - HKDF-SHA256 key derivation bound to client & receiver nonces
- * - AES-256-GCM authenticated encryption with deterministic sequence-derived 96-bit nonces
- * - HMAC-SHA256 challenge-response authentication for paired devices
+ * Cryptographic primitives for PHM1 v1.0:
+ * - Ed25519 long-term device identity & challenge-response signatures
+ * - Ephemeral X25519 key exchange
+ * - HKDF-SHA256 directional key derivation & 6-digit SAS
+ * - ChaCha20-Poly1305 AEAD encryption with 30-byte PHM1 header AAD & 128-packet replay window
  */
 object SessionCrypto {
-  private const val ECDH_CURVE = "secp256r1"
-  private const val AES_GCM_ALGO = "AES/GCM/NoPadding"
-  private const val GCM_TAG_BITS = 128
+  private const val TAG_BITS = 128
   private const val NONCE_BYTES = 12
-  private const val HKDF_INFO_PREFIX = "PhoneMic-PMIC-v1"
+  private const val HKDF_INFO_C2S = "phonemic-v1-c2s-key"
+  private const val HKDF_INFO_S2C = "phonemic-v1-s2c-key"
+  private const val HKDF_INFO_SAS = "phonemic-v1-sas"
 
   private val secureRandom = SecureRandom()
-
-  fun generateEphemeralKeyPair(): KeyPair {
-    val kpg = KeyPairGenerator.getInstance("EC")
-    kpg.initialize(ECGenParameterSpec(ECDH_CURVE), secureRandom)
-    return kpg.generateKeyPair()
-  }
-
-  fun decodePublicKey(x509Der: ByteArray): PublicKey {
-    val factory = KeyFactory.getInstance("EC")
-    return factory.generatePublic(X509EncodedKeySpec(x509Der))
-  }
 
   fun randomBytes(length: Int): ByteArray {
     val out = ByteArray(length)
@@ -51,79 +39,148 @@ object SessionCrypto {
     return out
   }
 
-  fun generatePairingToken(): ByteArray = randomBytes(32)
+  fun randomHex32(): String = bytesToHex(randomBytes(32))
 
-  fun generateShortVerificationCode(
-    sharedSecret: ByteArray,
-    clientNonce: ByteArray,
-    receiverNonce: ByteArray,
-  ): String {
-    val mac = Mac.getInstance("HmacSHA256")
-    mac.init(SecretKeySpec(sharedSecret, "HmacSHA256"))
-    mac.update(clientNonce)
-    mac.update(receiverNonce)
-    val digest = mac.doFinal()
-    val raw =
-      ((digest[0].toInt() and 0x7F) shl 24) or
-        ((digest[1].toInt() and 0xFF) shl 16) or
-        ((digest[2].toInt() and 0xFF) shl 8) or
-        (digest[3].toInt() and 0xFF)
-    val code = raw % 1_000_000
-    return code.toString().padStart(6, '0')
+  fun bytesToHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+  fun hexToBytes(hex: String): ByteArray {
+    require(hex.length % 2 == 0) { "Invalid hex length ${hex.length}" }
+    return ByteArray(hex.length / 2) { i ->
+      hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+    }
   }
 
-  fun computeSharedSecret(privateKey: PrivateKey, peerPublicKeyDer: ByteArray): ByteArray {
-    val peerKey = decodePublicKey(peerPublicKeyDer)
-    val agreement = KeyAgreement.getInstance("ECDH")
-    agreement.init(privateKey)
-    agreement.doPhase(peerKey, true)
-    return agreement.generateSecret()
+  class IdentityKeyPair private constructor(
+    private val privateKey: Ed25519PrivateKeyParameters,
+    private val publicKey: Ed25519PublicKeyParameters,
+  ) {
+    val seedBytes: ByteArray
+      get() = privateKey.encoded
+
+    val publicKeyBytes: ByteArray
+      get() = publicKey.encoded
+
+    val publicKeyHex: String
+      get() = bytesToHex(publicKeyBytes)
+
+    fun sign(message: ByteArray): ByteArray {
+      val signer = Ed25519Signer()
+      signer.init(true, privateKey)
+      signer.update(message, 0, message.size)
+      return signer.generateSignature()
+    }
+
+    fun signHex(message: ByteArray): String = bytesToHex(sign(message))
+
+    companion object {
+      fun generate(): IdentityKeyPair {
+        val priv = Ed25519PrivateKeyParameters(secureRandom)
+        return IdentityKeyPair(priv, priv.generatePublicKey())
+      }
+
+      fun fromSeedBytes(seed: ByteArray): IdentityKeyPair {
+        require(seed.size == 32) { "Ed25519 seed must be 32 bytes" }
+        val priv = Ed25519PrivateKeyParameters(seed, 0)
+        return IdentityKeyPair(priv, priv.generatePublicKey())
+      }
+    }
   }
 
-  fun deriveSessionKey(
+  fun verifySignatureHex(pubkeyHex: String, message: ByteArray, signatureHex: String): Boolean {
+    return try {
+      val pkBytes = hexToBytes(pubkeyHex)
+      val sigBytes = hexToBytes(signatureHex)
+      if (pkBytes.size != 32 || sigBytes.size != 64) return false
+      val pub = Ed25519PublicKeyParameters(pkBytes, 0)
+      val verifier = Ed25519Signer()
+      verifier.init(false, pub)
+      verifier.update(message, 0, message.size)
+      verifier.verifySignature(sigBytes)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  class EphemeralExchange private constructor(
+    private val privateKey: X25519PrivateKeyParameters,
+    val publicKeyBytes: ByteArray,
+  ) {
+    val publicHex: String
+      get() = bytesToHex(publicKeyBytes)
+
+    fun computeSharedSecret(peerPublicHex: String): ByteArray {
+      val peerBytes = hexToBytes(peerPublicHex)
+      require(peerBytes.size == 32) { "X25519 public key must be 32 bytes" }
+      val peerPub = X25519PublicKeyParameters(peerBytes, 0)
+      val agreement = X25519Agreement()
+      agreement.init(privateKey)
+      val shared = ByteArray(agreement.agreementSize)
+      agreement.calculateAgreement(peerPub, shared, 0)
+      return shared
+    }
+
+    fun complete(
+      peerPublicHex: String,
+      clientNonce: ByteArray,
+      serverNonce: ByteArray,
+      receiverIsServer: Boolean = false,
+    ): SessionKeys {
+      val shared = computeSharedSecret(peerPublicHex)
+      return deriveSessionKeys(shared, clientNonce, serverNonce, receiverIsServer)
+    }
+
+    companion object {
+      fun create(): EphemeralExchange {
+        val priv = X25519PrivateKeyParameters(secureRandom)
+        return EphemeralExchange(priv, priv.generatePublicKey().encoded)
+      }
+
+      fun fromPrivateBytes(privBytes: ByteArray): EphemeralExchange {
+        require(privBytes.size == 32) { "X25519 private key must be 32 bytes" }
+        val priv = X25519PrivateKeyParameters(privBytes, 0)
+        return EphemeralExchange(priv, priv.generatePublicKey().encoded)
+      }
+    }
+  }
+
+  data class SessionKeys(
+    val txKey: ByteArray,
+    val rxKey: ByteArray,
+    val sasCode: String,
+  )
+
+  fun deriveSessionKeys(
     sharedSecret: ByteArray,
     clientNonce: ByteArray,
-    receiverNonce: ByteArray,
-  ): SessionCipher {
-    val salt = ByteArray(clientNonce.size + receiverNonce.size)
+    serverNonce: ByteArray,
+    receiverIsServer: Boolean = false,
+  ): SessionKeys {
+    val salt = ByteArray(clientNonce.size + serverNonce.size)
     System.arraycopy(clientNonce, 0, salt, 0, clientNonce.size)
-    System.arraycopy(receiverNonce, 0, salt, clientNonce.size, receiverNonce.size)
+    System.arraycopy(serverNonce, 0, salt, clientNonce.size, serverNonce.size)
 
     val prk = hkdfExtract(salt, sharedSecret)
-    val okm = hkdfExpand(prk, HKDF_INFO_PREFIX.toByteArray(Charsets.UTF_8), 36)
-    val aesKeyBytes = okm.copyOfRange(0, 32)
-    val noncePrefix = okm.copyOfRange(32, 36)
-    return SessionCipher(SecretKeySpec(aesKeyBytes, "AES"), noncePrefix)
+    val c2s = hkdfExpand(prk, HKDF_INFO_C2S.toByteArray(Charsets.UTF_8), 32)
+    val s2c = hkdfExpand(prk, HKDF_INFO_S2C.toByteArray(Charsets.UTF_8), 32)
+    val sasBytes = hkdfExpand(prk, HKDF_INFO_SAS.toByteArray(Charsets.UTF_8), 4)
+
+    val sasRaw =
+      ((sasBytes[0].toLong() and 0xFFL) shl 24) or
+        ((sasBytes[1].toLong() and 0xFFL) shl 16) or
+        ((sasBytes[2].toLong() and 0xFFL) shl 8) or
+        (sasBytes[3].toLong() and 0xFFL)
+    val sasCode = (sasRaw % 1_000_000L).toString().padStart(6, '0')
+
+    return if (receiverIsServer) {
+      SessionKeys(txKey = s2c, rxKey = c2s, sasCode = sasCode)
+    } else {
+      SessionKeys(txKey = c2s, rxKey = s2c, sasCode = sasCode)
+    }
   }
 
-  fun computeAuthProof(
-    pairingToken: ByteArray,
-    clientId: String,
-    clientNonce: ByteArray,
-    receiverNonce: ByteArray,
-  ): ByteArray {
-    val mac = Mac.getInstance("HmacSHA256")
-    mac.init(SecretKeySpec(pairingToken, "HmacSHA256"))
-    mac.update(clientId.toByteArray(Charsets.UTF_8))
-    mac.update(clientNonce)
-    mac.update(receiverNonce)
-    return mac.doFinal()
-  }
-
-  fun verifyAuthProof(
-    pairingToken: ByteArray,
-    clientId: String,
-    clientNonce: ByteArray,
-    receiverNonce: ByteArray,
-    candidateProof: ByteArray,
-  ): Boolean {
-    val expected = computeAuthProof(pairingToken, clientId, clientNonce, receiverNonce)
-    return MessageDigest.isEqual(expected, candidateProof)
-  }
-
-  fun fingerprintHex(bytes: ByteArray): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-    return digest.take(8).joinToString(":") { "%02X".format(it) }
+  fun keyFingerprint(pubkeyHex: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(pubkeyHex.toByteArray(Charsets.UTF_8))
+    return digest.take(8).joinToString(":") { "%02x".format(it) }
   }
 
   private fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
@@ -154,40 +211,55 @@ object SessionCrypto {
   }
 
   class SessionCipher(
-    private val key: SecretKey,
-    private val noncePrefix: ByteArray,
+    keys: SessionKeys,
+    receiverIsServer: Boolean = false,
   ) {
+    private val txKey = KeyParameter(keys.txKey)
+    private val rxKey = KeyParameter(keys.rxKey)
+    private val txDirTag =
+      if (receiverIsServer) "S2C1".toByteArray(Charsets.US_ASCII)
+      else "C2S1".toByteArray(Charsets.US_ASCII)
+    private val rxDirTag =
+      if (receiverIsServer) "C2S1".toByteArray(Charsets.US_ASCII)
+      else "S2C1".toByteArray(Charsets.US_ASCII)
     private val replayWindow = ReplayWindow()
-
-    init {
-      require(noncePrefix.size == 4) { "Nonce prefix must be 4 bytes" }
-    }
+    val sasCode: String = keys.sasCode
 
     fun encrypt(sequence: Long, plaintext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray {
-      val nonce = buildNonce(sequence)
-      val cipher = Cipher.getInstance(AES_GCM_ALGO)
-      cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
-      if (aad.isNotEmpty()) cipher.updateAAD(aad)
-      return cipher.doFinal(plaintext)
+      val nonce = buildNonce(txDirTag, sequence)
+      val cipher = ChaCha20Poly1305()
+      cipher.init(true, AEADParameters(txKey, TAG_BITS, nonce, aad))
+      val out = ByteArray(cipher.getOutputSize(plaintext.size))
+      var len = cipher.processBytes(plaintext, 0, plaintext.size, out, 0)
+      len += cipher.doFinal(out, len)
+      return if (len == out.size) out else out.copyOf(len)
     }
 
     @Synchronized
     fun decrypt(sequence: Long, ciphertext: ByteArray, aad: ByteArray = ByteArray(0)): ByteArray {
       replayWindow.check(sequence)
-      val nonce = buildNonce(sequence)
-      val cipher = Cipher.getInstance(AES_GCM_ALGO)
-      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
-      if (aad.isNotEmpty()) cipher.updateAAD(aad)
-      val plaintext = cipher.doFinal(ciphertext)
+      val nonce = buildNonce(rxDirTag, sequence)
+      val cipher = ChaCha20Poly1305()
+      cipher.init(false, AEADParameters(rxKey, TAG_BITS, nonce, aad))
+      val out = ByteArray(cipher.getOutputSize(ciphertext.size))
+      val plaintext =
+        try {
+          var len = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+          len += cipher.doFinal(out, len)
+          if (len == out.size) out else out.copyOf(len)
+        } catch (e: InvalidCipherTextException) {
+          throw SecurityException("PHM1 AEAD authentication failed", e)
+        }
       replayWindow.accept(sequence)
       return plaintext
     }
 
-    private fun buildNonce(sequence: Long): ByteArray {
-      val buf = ByteBuffer.allocate(NONCE_BYTES).order(ByteOrder.BIG_ENDIAN)
-      buf.put(noncePrefix)
-      buf.putLong(sequence)
-      return buf.array()
+    private fun buildNonce(dirTag: ByteArray, sequence: Long): ByteArray {
+      return ByteBuffer.allocate(NONCE_BYTES)
+        .order(ByteOrder.BIG_ENDIAN)
+        .put(dirTag)
+        .putLong(sequence)
+        .array()
     }
   }
 
@@ -235,7 +307,8 @@ object SessionCrypto {
     }
 
     companion object {
-      private val WINDOW_MASK = java.math.BigInteger.ONE.shiftLeft(128).subtract(java.math.BigInteger.ONE)
+      private val WINDOW_MASK =
+        java.math.BigInteger.ONE.shiftLeft(128).subtract(java.math.BigInteger.ONE)
     }
   }
 }

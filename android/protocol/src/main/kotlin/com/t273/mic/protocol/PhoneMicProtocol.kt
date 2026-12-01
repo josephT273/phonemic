@@ -6,75 +6,161 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.charset.StandardCharsets
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 
 object PhoneMicProtocol {
-  val MAGIC: ByteArray = byteArrayOf(0x50, 0x4D, 0x49, 0x43) // "PMIC"
-  const val VERSION: Byte = 1
-  const val HEADER_SIZE: Int = 16
+  val MAGIC: ByteArray = byteArrayOf(0x50, 0x48, 0x4D, 0x31) // "PHM1"
+  const val VERSION_MAJOR: Int = 1
+  const val VERSION_MINOR: Int = 0
+  const val HEADER_SIZE: Int = 30
   const val MAX_PAYLOAD_BYTES: Int = 65_536
+  const val ANDROID_APP_ID: String = "com.t273.mic"
+  const val DEFAULT_PORT: Int = 47700
+  const val DISCOVERY_PORT: Int = 47701
 
-  const val FLAG_ENCRYPTED: Int = 0x0001
-  const val FLAG_MUTED: Int = 0x0002
-  const val FLAG_CODEC_OPUS: Int = 0x0004
-  const val FLAG_CODEC_PCM16: Int = 0x0008
+  const val FLAG_ENCRYPTED: Int = 0x01
+  const val FLAG_CONTROL: Int = 0x02
+  const val FLAG_AUDIO: Int = 0x04
 }
 
-enum class PacketType(val code: Byte) {
-  HELLO(0x01),
-  HELLO_ACK(0x02),
-  PAIR_REQUEST(0x03),
-  PAIR_RESPONSE(0x04),
-  AUTH_PROOF(0x05),
-  AUTH_RESULT(0x06),
-  AUDIO_FRAME(0x10),
-  PING(0x11),
-  PONG(0x12),
-  CONTROL(0x13),
-  BYE(0x14);
+enum class MessageType(val code: Byte) {
+  DISCOVERY_BEACON(0x01),
+  DISCOVERY_RESPONSE(0x02),
+  CLIENT_HELLO(0x10),
+  SERVER_HELLO(0x11),
+  PAIR_REQUEST(0x12),
+  PAIR_CHALLENGE(0x13),
+  PAIR_CONFIRM(0x14),
+  PAIR_REJECT(0x15),
+  AUTH_CHALLENGE(0x16),
+  AUTH_RESPONSE(0x17),
+  SESSION_NEGOTIATE(0x20),
+  SESSION_ACCEPT(0x21),
+  TRANSPORT_SWITCH(0x22),
+  TRANSPORT_ACK(0x23),
+  AUDIO_FRAME(0x30),
+  HEARTBEAT(0x40),
+  HEARTBEAT_ACK(0x41),
+  MUTE_STATE(0x42),
+  ERROR_REPORT(0x50),
+  DISCONNECT(0x60);
 
   companion object {
-    fun fromCode(code: Byte): PacketType =
+    fun fromCode(code: Byte): MessageType =
       entries.firstOrNull { it.code == code }
-        ?: throw ProtocolException("Unknown packet type: 0x${code.toUByte().toString(16)}")
+        ?: throw ProtocolException("Unknown message type: 0x${code.toUByte().toString(16)}")
   }
 }
 
 class ProtocolException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
+data class FrameHeader(
+  val versionMajor: Int = PhoneMicProtocol.VERSION_MAJOR,
+  val versionMinor: Int = PhoneMicProtocol.VERSION_MINOR,
+  val flags: Int,
+  val type: MessageType,
+  val sequence: Long,
+  val timestampUs: Long,
+  val payloadLength: Int,
+) {
+  fun encode(): ByteArray {
+    if (payloadLength < 0 || payloadLength > PhoneMicProtocol.MAX_PAYLOAD_BYTES) {
+      throw ProtocolException("Payload size $payloadLength out of bounds")
+    }
+    return ByteBuffer.allocate(PhoneMicProtocol.HEADER_SIZE)
+      .order(ByteOrder.BIG_ENDIAN)
+      .put(PhoneMicProtocol.MAGIC)
+      .putShort(versionMajor.toShort())
+      .putShort(versionMinor.toShort())
+      .put(flags.toByte())
+      .put(type.code)
+      .putLong(sequence)
+      .putLong(timestampUs)
+      .putInt(payloadLength)
+      .array()
+  }
+
+  companion object {
+    fun decode(headerBytes: ByteArray): FrameHeader {
+      if (headerBytes.size < PhoneMicProtocol.HEADER_SIZE) {
+        throw ProtocolException(
+          "Truncated header: expected ${PhoneMicProtocol.HEADER_SIZE}, got ${headerBytes.size}"
+        )
+      }
+      for (i in 0 until 4) {
+        if (headerBytes[i] != PhoneMicProtocol.MAGIC[i]) {
+          throw ProtocolException("Invalid PHM1 protocol magic")
+        }
+      }
+      val buf = ByteBuffer.wrap(headerBytes, 4, PhoneMicProtocol.HEADER_SIZE - 4)
+        .order(ByteOrder.BIG_ENDIAN)
+      val major = buf.short.toInt() and 0xFFFF
+      val minor = buf.short.toInt() and 0xFFFF
+      if (major != PhoneMicProtocol.VERSION_MAJOR) {
+        throw ProtocolException("Unsupported protocol version: $major.$minor")
+      }
+      val flags = buf.get().toInt() and 0xFF
+      val type = MessageType.fromCode(buf.get())
+      val sequence = buf.long
+      val timestampUs = buf.long
+      val payloadLength = buf.int
+      if (payloadLength < 0 || payloadLength > PhoneMicProtocol.MAX_PAYLOAD_BYTES) {
+        throw ProtocolException("Invalid payload length: $payloadLength")
+      }
+      return FrameHeader(
+        versionMajor = major,
+        versionMinor = minor,
+        flags = flags,
+        type = type,
+        sequence = sequence,
+        timestampUs = timestampUs,
+        payloadLength = payloadLength,
+      )
+    }
+  }
+}
+
 data class ProtocolPacket(
-  val type: PacketType,
+  val type: MessageType,
   val flags: Int,
   val sequence: Long,
   val payload: ByteArray,
-  val version: Byte = PhoneMicProtocol.VERSION,
+  val timestampUs: Long = 0L,
+  val versionMajor: Int = PhoneMicProtocol.VERSION_MAJOR,
+  val versionMinor: Int = PhoneMicProtocol.VERSION_MINOR,
 ) {
   val isEncrypted: Boolean
     get() = (flags and PhoneMicProtocol.FLAG_ENCRYPTED) != 0
 
-  val isMuted: Boolean
-    get() = (flags and PhoneMicProtocol.FLAG_MUTED) != 0
+  fun header(): FrameHeader =
+    FrameHeader(
+      versionMajor = versionMajor,
+      versionMinor = versionMinor,
+      flags = flags,
+      type = type,
+      sequence = sequence,
+      timestampUs = timestampUs,
+      payloadLength = payload.size,
+    )
 
-  fun encodeHeader(): ByteArray {
-    require(payload.size <= PhoneMicProtocol.MAX_PAYLOAD_BYTES) {
-      "Payload size ${payload.size} exceeds max ${PhoneMicProtocol.MAX_PAYLOAD_BYTES}"
+  fun encodeHeader(): ByteArray = header().encode()
+
+  fun encodeFrame(): ByteArray {
+    val hdr = encodeHeader()
+    return ByteArray(hdr.size + payload.size).apply {
+      System.arraycopy(hdr, 0, this, 0, hdr.size)
+      System.arraycopy(payload, 0, this, hdr.size, payload.size)
     }
-    val buf = ByteBuffer.allocate(PhoneMicProtocol.HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
-    buf.put(PhoneMicProtocol.MAGIC)
-    buf.put(version)
-    buf.put(type.code)
-    buf.putShort((flags and 0xFFFF).toShort())
-    buf.putInt(sequence.toInt())
-    buf.putInt(payload.size)
-    return buf.array()
   }
 
-  fun encode(): ByteArray {
-    val header = encodeHeader()
-    val out = ByteArray(header.size + payload.size)
-    System.arraycopy(header, 0, out, 0, header.size)
-    System.arraycopy(payload, 0, out, header.size, payload.size)
-    return out
+  fun writeToStream(output: OutputStream) {
+    output.write(encodeFrame())
+    output.flush()
   }
 
   override fun equals(other: Any?): Boolean {
@@ -83,7 +169,9 @@ data class ProtocolPacket(
     return type == other.type &&
       flags == other.flags &&
       sequence == other.sequence &&
-      version == other.version &&
+      timestampUs == other.timestampUs &&
+      versionMajor == other.versionMajor &&
+      versionMinor == other.versionMinor &&
       payload.contentEquals(other.payload)
   }
 
@@ -91,537 +179,308 @@ data class ProtocolPacket(
     var result = type.hashCode()
     result = 31 * result + flags
     result = 31 * result + sequence.hashCode()
+    result = 31 * result + timestampUs.hashCode()
     result = 31 * result + payload.contentHashCode()
-    result = 31 * result + version
     return result
   }
 
   companion object {
-    fun decodeHeader(headerBytes: ByteArray): ParsedHeader {
-      if (headerBytes.size != PhoneMicProtocol.HEADER_SIZE) {
-        throw ProtocolException("Invalid header length: ${headerBytes.size}")
-      }
-      for (i in PhoneMicProtocol.MAGIC.indices) {
-        if (headerBytes[i] != PhoneMicProtocol.MAGIC[i]) {
-          throw ProtocolException("Invalid magic header")
-        }
-      }
-      val buf = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN)
-      buf.position(4)
-      val version = buf.get()
-      if (version != PhoneMicProtocol.VERSION) {
-        throw ProtocolException("Unsupported protocol version: $version")
-      }
-      val type = PacketType.fromCode(buf.get())
-      val flags = buf.short.toInt() and 0xFFFF
-      val sequence = buf.int.toLong() and 0xFFFF_FFFFL
-      val payloadLength = buf.int
-      if (payloadLength < 0 || payloadLength > PhoneMicProtocol.MAX_PAYLOAD_BYTES) {
-        throw ProtocolException("Invalid payload length: $payloadLength")
-      }
-      return ParsedHeader(version, type, flags, sequence, payloadLength)
+    fun writeToStream(output: OutputStream, packet: ProtocolPacket) {
+      packet.writeToStream(output)
     }
 
-    fun decode(rawBytes: ByteArray): ProtocolPacket {
-      if (rawBytes.size < PhoneMicProtocol.HEADER_SIZE) {
-        throw ProtocolException("Packet too short: ${rawBytes.size}")
+    fun decodeFrame(bytes: ByteArray): ProtocolPacket {
+      val hdr = FrameHeader.decode(bytes)
+      val total = PhoneMicProtocol.HEADER_SIZE + hdr.payloadLength
+      if (bytes.size < total) {
+        throw ProtocolException("Truncated frame: expected $total bytes, got ${bytes.size}")
       }
-      val header = decodeHeader(rawBytes.copyOfRange(0, PhoneMicProtocol.HEADER_SIZE))
-      val expectedSize = PhoneMicProtocol.HEADER_SIZE + header.payloadLength
-      if (rawBytes.size < expectedSize) {
-        throw ProtocolException("Truncated packet: expected $expectedSize, got ${rawBytes.size}")
-      }
-      val payload = rawBytes.copyOfRange(PhoneMicProtocol.HEADER_SIZE, expectedSize)
+      val payload = bytes.copyOfRange(PhoneMicProtocol.HEADER_SIZE, total)
       return ProtocolPacket(
-        type = header.type,
-        flags = header.flags,
-        sequence = header.sequence,
+        type = hdr.type,
+        flags = hdr.flags,
+        sequence = hdr.sequence,
         payload = payload,
-        version = header.version,
+        timestampUs = hdr.timestampUs,
+        versionMajor = hdr.versionMajor,
+        versionMinor = hdr.versionMinor,
       )
     }
 
     fun readFromStream(input: InputStream): ProtocolPacket {
-      val headerBytes = ByteArray(PhoneMicProtocol.HEADER_SIZE)
-      readFully(input, headerBytes)
-      val header = decodeHeader(headerBytes)
-      val payload = ByteArray(header.payloadLength)
-      if (header.payloadLength > 0) {
-        readFully(input, payload)
-      }
+      val headerBytes = readFully(input, PhoneMicProtocol.HEADER_SIZE)
+      val hdr = FrameHeader.decode(headerBytes)
+      val payload =
+        if (hdr.payloadLength == 0) ByteArray(0) else readFully(input, hdr.payloadLength)
       return ProtocolPacket(
-        type = header.type,
-        flags = header.flags,
-        sequence = header.sequence,
+        type = hdr.type,
+        flags = hdr.flags,
+        sequence = hdr.sequence,
         payload = payload,
-        version = header.version,
+        timestampUs = hdr.timestampUs,
+        versionMajor = hdr.versionMajor,
+        versionMinor = hdr.versionMinor,
       )
     }
 
-    fun writeToStream(output: OutputStream, packet: ProtocolPacket) {
-      output.write(packet.encode())
-      output.flush()
-    }
-
-    private fun readFully(input: InputStream, target: ByteArray) {
+    private fun readFully(input: InputStream, count: Int): ByteArray {
+      val out = ByteArray(count)
       var offset = 0
-      while (offset < target.size) {
-        val read = input.read(target, offset, target.size - offset)
-        if (read < 0) {
-          throw EOFException("Stream closed while reading packet")
-        }
+      while (offset < count) {
+        val read = input.read(out, offset, count - offset)
+        if (read < 0) throw EOFException("Unexpected end of PHM1 stream")
         offset += read
       }
+      return out
     }
   }
 }
 
-data class ParsedHeader(
-  val version: Byte,
-  val type: PacketType,
-  val flags: Int,
-  val sequence: Long,
-  val payloadLength: Int,
+data class AudioPacketPayload(
+  val dtxSilence: Boolean = false,
+  val hasFec: Boolean = false,
+  val senderMuted: Boolean = false,
+  val codec: AudioCodec,
+  val sampleRateHz: Int,
+  val channels: Int,
+  val frameSamplesPerChannel: Int,
+  val data: ByteArray,
+) {
+  fun encode(): ByteArray {
+    var flags = 0
+    if (dtxSilence) flags = flags or 0x01
+    if (hasFec) flags = flags or 0x02
+    if (senderMuted) flags = flags or 0x04
+    val codecByte: Byte =
+      when (codec) {
+        AudioCodec.OPUS -> 0
+        AudioCodec.PCM_16 -> 1
+      }
+    val srKhz = (sampleRateHz / 1000).coerceIn(1, 255)
+    return ByteBuffer.allocate(SUBHEADER_LEN + data.size)
+      .order(ByteOrder.BIG_ENDIAN)
+      .put(flags.toByte())
+      .put(codecByte)
+      .put(srKhz.toByte())
+      .put(channels.toByte())
+      .putShort(frameSamplesPerChannel.toShort())
+      .put(data)
+      .array()
+  }
+
+  override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (other !is AudioPacketPayload) return false
+    return dtxSilence == other.dtxSilence &&
+      hasFec == other.hasFec &&
+      senderMuted == other.senderMuted &&
+      codec == other.codec &&
+      sampleRateHz == other.sampleRateHz &&
+      channels == other.channels &&
+      frameSamplesPerChannel == other.frameSamplesPerChannel &&
+      data.contentEquals(other.data)
+  }
+
+  override fun hashCode(): Int {
+    var result = codec.hashCode()
+    result = 31 * result + sampleRateHz
+    result = 31 * result + channels
+    result = 31 * result + frameSamplesPerChannel
+    result = 31 * result + data.contentHashCode()
+    return result
+  }
+
+  companion object {
+    const val SUBHEADER_LEN = 6
+
+    fun decode(bytes: ByteArray): AudioPacketPayload {
+      if (bytes.size < SUBHEADER_LEN) {
+        throw ProtocolException("AudioPacketPayload too short: ${bytes.size}")
+      }
+      val flags = bytes[0].toInt() and 0xFF
+      val codec =
+        when (val code = bytes[1].toInt() and 0xFF) {
+          0 -> AudioCodec.OPUS
+          1 -> AudioCodec.PCM_16
+          else -> throw ProtocolException("Unknown PHM1 audio codec: $code")
+        }
+      val srKhz = bytes[2].toInt() and 0xFF
+      val sampleRateHz = if (srKhz == 44) 44_100 else srKhz * 1000
+      val channels = bytes[3].toInt() and 0xFF
+      if (channels == 0 || channels > 2 || sampleRateHz == 0) {
+        throw ProtocolException("Invalid PHM1 audio params: sr=$sampleRateHz, ch=$channels")
+      }
+      val frameSamples =
+        ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
+      val data = bytes.copyOfRange(SUBHEADER_LEN, bytes.size)
+      return AudioPacketPayload(
+        dtxSilence = (flags and 0x01) != 0,
+        hasFec = (flags and 0x02) != 0,
+        senderMuted = (flags and 0x04) != 0,
+        codec = codec,
+        sampleRateHz = sampleRateHz,
+        channels = channels,
+        frameSamplesPerChannel = frameSamples,
+        data = data,
+      )
+    }
+  }
+}
+
+@Serializable
+data class Phm1Version(val major: Int = 1, val minor: Int = 0)
+
+@Serializable
+data class Phm1AudioFormatSpec(
+  val codec: String = "opus",
+  @SerialName("sample_rate_hz") val sampleRateHz: Int = 48_000,
+  val channels: Int = 1,
+  @SerialName("frame_duration_ms") val frameDurationMs: Int = 20,
+  @SerialName("bitrate_bps") val bitrateBps: Int = 48_000,
+  @SerialName("inband_fec") val inbandFec: Boolean = true,
+  val dtx: Boolean = false,
 )
 
-data class HelloPayload(
-  val clientId: String,
-  val clientName: String,
-  val sampleRateHz: Int,
-  val channelCount: Int,
-  val frameDurationMs: Int,
-  val bitrateBps: Int,
-  val preferredCodec: AudioCodec,
-  val supportedCodecs: List<AudioCodec>,
-  val clientPublicKeyDer: ByteArray,
-  val clientNonce: ByteArray,
-) {
-  fun encode(): ByteArray {
-    val idBytes = clientId.toByteArray(StandardCharsets.UTF_8)
-    val nameBytes = clientName.toByteArray(StandardCharsets.UTF_8)
-    val codecMask =
-      supportedCodecs.fold(0) { acc, codec ->
-        acc or (1 shl codec.wireCode.toInt())
-      }
-    val size =
-      2 + idBytes.size +
-        2 + nameBytes.size +
-        4 + 1 + 1 + 4 + 1 + 1 +
-        2 + clientPublicKeyDer.size +
-        2 + clientNonce.size
-    val buf = ByteBuffer.allocate(size).order(ByteOrder.BIG_ENDIAN)
-    putLengthPrefixedBytes(buf, idBytes)
-    putLengthPrefixedBytes(buf, nameBytes)
-    buf.putInt(sampleRateHz)
-    buf.put(channelCount.toByte())
-    buf.put(frameDurationMs.toByte())
-    buf.putInt(bitrateBps)
-    buf.put(preferredCodec.wireCode)
-    buf.put(codecMask.toByte())
-    putLengthPrefixedBytes(buf, clientPublicKeyDer)
-    putLengthPrefixedBytes(buf, clientNonce)
-    return buf.array()
+@Serializable
+data class ControlEnvelope(val type: String, val body: JsonElement)
+
+@Serializable
+data class DiscoveryBeaconMsg(
+  val version: Phm1Version = Phm1Version(),
+  @SerialName("device_id") val deviceId: String,
+  @SerialName("device_name") val deviceName: String,
+  @SerialName("app_id") val appId: String = PhoneMicProtocol.ANDROID_APP_ID,
+  @SerialName("listen_port") val listenPort: Int = PhoneMicProtocol.DEFAULT_PORT,
+  @SerialName("supported_transports") val supportedTransports: List<String> = listOf("wifi"),
+  @SerialName("identity_pubkey_hex") val identityPubkeyHex: String,
+)
+
+@Serializable
+data class DiscoveryResponseMsg(
+  val version: Phm1Version = Phm1Version(),
+  @SerialName("receiver_id") val receiverId: String,
+  @SerialName("receiver_name") val receiverName: String,
+  @SerialName("os_family") val osFamily: String,
+  @SerialName("listen_port") val listenPort: Int,
+  @SerialName("supported_transports") val supportedTransports: List<String>,
+  @SerialName("identity_pubkey_hex") val identityPubkeyHex: String,
+  @SerialName("requires_pairing") val requiresPairing: Boolean = true,
+)
+
+@Serializable
+data class ClientHelloMsg(
+  val version: Phm1Version = Phm1Version(),
+  @SerialName("device_id") val deviceId: String,
+  @SerialName("device_name") val deviceName: String,
+  @SerialName("app_id") val appId: String = PhoneMicProtocol.ANDROID_APP_ID,
+  val transport: String,
+  @SerialName("identity_pubkey_hex") val identityPubkeyHex: String,
+  @SerialName("ephemeral_x25519_hex") val ephemeralX25519Hex: String,
+  @SerialName("client_nonce_hex") val clientNonceHex: String,
+)
+
+@Serializable
+data class ServerHelloMsg(
+  val version: Phm1Version = Phm1Version(),
+  @SerialName("receiver_id") val receiverId: String,
+  @SerialName("receiver_name") val receiverName: String,
+  @SerialName("os_family") val osFamily: String,
+  val transport: String,
+  @SerialName("identity_pubkey_hex") val identityPubkeyHex: String,
+  @SerialName("ephemeral_x25519_hex") val ephemeralX25519Hex: String,
+  @SerialName("server_nonce_hex") val serverNonceHex: String,
+  val paired: Boolean,
+)
+
+@Serializable
+data class PairRequestMsg(
+  @SerialName("device_id") val deviceId: String,
+  @SerialName("device_name") val deviceName: String,
+  @SerialName("identity_pubkey_hex") val identityPubkeyHex: String,
+  @SerialName("signature_hex") val signatureHex: String,
+)
+
+@Serializable
+data class PairChallengeMsg(
+  @SerialName("challenge_nonce_hex") val challengeNonceHex: String,
+  @SerialName("sas_code") val sasCode: String,
+  @SerialName("expires_in_secs") val expiresInSecs: Long,
+)
+
+@Serializable
+data class PairConfirmMsg(
+  @SerialName("device_id") val deviceId: String,
+  @SerialName("challenge_nonce_hex") val challengeNonceHex: String,
+  @SerialName("signature_hex") val signatureHex: String,
+  @SerialName("user_confirmed") val userConfirmed: Boolean,
+)
+
+@Serializable
+data class PairRejectMsg(val reason: String)
+
+@Serializable
+data class AuthChallengeMsg(@SerialName("challenge_nonce_hex") val challengeNonceHex: String)
+
+@Serializable
+data class AuthResponseMsg(
+  @SerialName("device_id") val deviceId: String,
+  @SerialName("signature_hex") val signatureHex: String,
+)
+
+@Serializable
+data class SessionNegotiateMsg(
+  @SerialName("desired_audio") val desiredAudio: Phm1AudioFormatSpec,
+  @SerialName("target_jitter_ms") val targetJitterMs: Int = 20,
+  @SerialName("preferred_transport") val preferredTransport: String = "wifi",
+)
+
+@Serializable
+data class SessionAcceptMsg(
+  @SerialName("negotiated_audio") val negotiatedAudio: Phm1AudioFormatSpec,
+  @SerialName("target_jitter_ms") val targetJitterMs: Int,
+  @SerialName("active_transport") val activeTransport: String,
+  @SerialName("session_id") val sessionId: String,
+)
+
+@Serializable
+data class HeartbeatMsg(
+  @SerialName("sent_at_us") val sentAtUs: Long,
+  @SerialName("buffer_fill_ms") val bufferFillMs: Int,
+  @SerialName("packets_received") val packetsReceived: Long,
+  @SerialName("packets_lost") val packetsLost: Long,
+)
+
+@Serializable
+data class HeartbeatAckMsg(
+  @SerialName("echoed_sent_at_us") val echoedSentAtUs: Long,
+  @SerialName("receiver_time_us") val receiverTimeUs: Long,
+  @SerialName("jitter_ms") val jitterMs: Int,
+  val underruns: Long,
+)
+
+@Serializable
+data class MuteStateMsg(val muted: Boolean, val initiator: String = "android")
+
+@Serializable
+data class ErrorReportMsg(val code: Int, val message: String, val fatal: Boolean)
+
+@Serializable
+data class DisconnectNoticeMsg(val reason: String)
+
+object Phm1Json {
+  val json = Json {
+    encodeDefaults = true
+    ignoreUnknownKeys = true
   }
 
-  override fun equals(other: Any?): Boolean {
-    if (this === other) return true
-    if (other !is HelloPayload) return false
-    return clientId == other.clientId &&
-      clientName == other.clientName &&
-      sampleRateHz == other.sampleRateHz &&
-      channelCount == other.channelCount &&
-      frameDurationMs == other.frameDurationMs &&
-      bitrateBps == other.bitrateBps &&
-      preferredCodec == other.preferredCodec &&
-      supportedCodecs == other.supportedCodecs &&
-      clientPublicKeyDer.contentEquals(other.clientPublicKeyDer) &&
-      clientNonce.contentEquals(other.clientNonce)
+  inline fun <reified T> encodeEnvelope(typeName: String, body: T): ByteArray {
+    val env = ControlEnvelope(type = typeName, body = json.encodeToJsonElement(body))
+    return json.encodeToString(env).toByteArray(Charsets.UTF_8)
   }
 
-  override fun hashCode(): Int {
-    var result = clientId.hashCode()
-    result = 31 * result + clientName.hashCode()
-    result = 31 * result + sampleRateHz
-    result = 31 * result + clientPublicKeyDer.contentHashCode()
-    return result
-  }
+  fun decodeEnvelope(bytes: ByteArray): ControlEnvelope =
+    json.decodeFromString<ControlEnvelope>(bytes.toString(Charsets.UTF_8))
 
-  companion object {
-    fun decode(bytes: ByteArray): HelloPayload {
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val clientId = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      val clientName = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      val sampleRateHz = buf.int
-      val channelCount = buf.get().toInt() and 0xFF
-      val frameDurationMs = buf.get().toInt() and 0xFF
-      val bitrateBps = buf.int
-      val preferredCodecByte = buf.get()
-      val preferredCodec =
-        AudioCodec.entries.firstOrNull { it.wireCode == preferredCodecByte }
-          ?: throw ProtocolException("Unknown preferred codec: $preferredCodecByte")
-      val codecMask = buf.get().toInt() and 0xFF
-      val supported =
-        AudioCodec.entries.filter { (codecMask and (1 shl it.wireCode.toInt())) != 0 }
-      val pubKey = readLengthPrefixedBytes(buf)
-      val nonce = readLengthPrefixedBytes(buf)
-      return HelloPayload(
-        clientId = clientId,
-        clientName = clientName,
-        sampleRateHz = sampleRateHz,
-        channelCount = channelCount,
-        frameDurationMs = frameDurationMs,
-        bitrateBps = bitrateBps,
-        preferredCodec = preferredCodec,
-        supportedCodecs = supported,
-        clientPublicKeyDer = pubKey,
-        clientNonce = nonce,
-      )
-    }
-  }
-}
-
-data class HelloAckPayload(
-  val receiverId: String,
-  val receiverName: String,
-  val acceptedCodec: AudioCodec,
-  val acceptedSampleRateHz: Int,
-  val pairingRequired: Boolean,
-  val udpAudioPort: Int,
-  val receiverPublicKeyDer: ByteArray,
-  val receiverNonce: ByteArray,
-) {
-  fun encode(): ByteArray {
-    val idBytes = receiverId.toByteArray(StandardCharsets.UTF_8)
-    val nameBytes = receiverName.toByteArray(StandardCharsets.UTF_8)
-    val size =
-      2 + idBytes.size +
-        2 + nameBytes.size +
-        1 + 4 + 1 + 4 +
-        2 + receiverPublicKeyDer.size +
-        2 + receiverNonce.size
-    val buf = ByteBuffer.allocate(size).order(ByteOrder.BIG_ENDIAN)
-    putLengthPrefixedBytes(buf, idBytes)
-    putLengthPrefixedBytes(buf, nameBytes)
-    buf.put(acceptedCodec.wireCode)
-    buf.putInt(acceptedSampleRateHz)
-    buf.put(if (pairingRequired) 1 else 0)
-    buf.putInt(udpAudioPort)
-    putLengthPrefixedBytes(buf, receiverPublicKeyDer)
-    putLengthPrefixedBytes(buf, receiverNonce)
-    return buf.array()
-  }
-
-  override fun equals(other: Any?): Boolean {
-    if (this === other) return true
-    if (other !is HelloAckPayload) return false
-    return receiverId == other.receiverId &&
-      receiverName == other.receiverName &&
-      acceptedCodec == other.acceptedCodec &&
-      acceptedSampleRateHz == other.acceptedSampleRateHz &&
-      pairingRequired == other.pairingRequired &&
-      udpAudioPort == other.udpAudioPort &&
-      receiverPublicKeyDer.contentEquals(other.receiverPublicKeyDer) &&
-      receiverNonce.contentEquals(other.receiverNonce)
-  }
-
-  override fun hashCode(): Int {
-    var result = receiverId.hashCode()
-    result = 31 * result + receiverName.hashCode()
-    result = 31 * result + receiverPublicKeyDer.contentHashCode()
-    return result
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): HelloAckPayload {
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val receiverId = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      val receiverName = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      val codecByte = buf.get()
-      val acceptedCodec =
-        AudioCodec.entries.firstOrNull { it.wireCode == codecByte }
-          ?: throw ProtocolException("Unknown accepted codec: $codecByte")
-      val sampleRate = buf.int
-      val pairingRequired = buf.get().toInt() != 0
-      val udpPort = buf.int
-      val pubKey = readLengthPrefixedBytes(buf)
-      val nonce = readLengthPrefixedBytes(buf)
-      return HelloAckPayload(
-        receiverId = receiverId,
-        receiverName = receiverName,
-        acceptedCodec = acceptedCodec,
-        acceptedSampleRateHz = sampleRate,
-        pairingRequired = pairingRequired,
-        udpAudioPort = udpPort,
-        receiverPublicKeyDer = pubKey,
-        receiverNonce = nonce,
-      )
-    }
-  }
-}
-
-data class PairRequestPayload(
-  val verificationCode: String,
-  val clientPublicKeyFingerprint: String,
-) {
-  fun encode(): ByteArray {
-    val codeBytes = verificationCode.toByteArray(StandardCharsets.UTF_8)
-    val fpBytes = clientPublicKeyFingerprint.toByteArray(StandardCharsets.UTF_8)
-    val buf = ByteBuffer.allocate(4 + codeBytes.size + fpBytes.size).order(ByteOrder.BIG_ENDIAN)
-    putLengthPrefixedBytes(buf, codeBytes)
-    putLengthPrefixedBytes(buf, fpBytes)
-    return buf.array()
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): PairRequestPayload {
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val code = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      val fp = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      return PairRequestPayload(code, fp)
-    }
-  }
-}
-
-data class PairResponsePayload(
-  val accepted: Boolean,
-  val pairingToken: ByteArray,
-  val reason: String = "",
-) {
-  fun encode(): ByteArray {
-    val reasonBytes = reason.toByteArray(StandardCharsets.UTF_8)
-    val buf =
-      ByteBuffer.allocate(1 + 2 + pairingToken.size + 2 + reasonBytes.size)
-        .order(ByteOrder.BIG_ENDIAN)
-    buf.put(if (accepted) 1 else 0)
-    putLengthPrefixedBytes(buf, pairingToken)
-    putLengthPrefixedBytes(buf, reasonBytes)
-    return buf.array()
-  }
-
-  override fun equals(other: Any?): Boolean {
-    if (this === other) return true
-    if (other !is PairResponsePayload) return false
-    return accepted == other.accepted &&
-      pairingToken.contentEquals(other.pairingToken) &&
-      reason == other.reason
-  }
-
-  override fun hashCode(): Int {
-    var result = accepted.hashCode()
-    result = 31 * result + pairingToken.contentHashCode()
-    result = 31 * result + reason.hashCode()
-    return result
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): PairResponsePayload {
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val accepted = buf.get().toInt() != 0
-      val token = readLengthPrefixedBytes(buf)
-      val reason = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      return PairResponsePayload(accepted, token, reason)
-    }
-  }
-}
-
-data class AuthProofPayload(
-  val clientId: String,
-  val hmacProof: ByteArray,
-) {
-  fun encode(): ByteArray {
-    val idBytes = clientId.toByteArray(StandardCharsets.UTF_8)
-    val buf =
-      ByteBuffer.allocate(2 + idBytes.size + 2 + hmacProof.size).order(ByteOrder.BIG_ENDIAN)
-    putLengthPrefixedBytes(buf, idBytes)
-    putLengthPrefixedBytes(buf, hmacProof)
-    return buf.array()
-  }
-
-  override fun equals(other: Any?): Boolean {
-    if (this === other) return true
-    if (other !is AuthProofPayload) return false
-    return clientId == other.clientId && hmacProof.contentEquals(other.hmacProof)
-  }
-
-  override fun hashCode(): Int = 31 * clientId.hashCode() + hmacProof.contentHashCode()
-
-  companion object {
-    fun decode(bytes: ByteArray): AuthProofPayload {
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val id = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      val proof = readLengthPrefixedBytes(buf)
-      return AuthProofPayload(id, proof)
-    }
-  }
-}
-
-data class AuthResultPayload(
-  val authenticated: Boolean,
-  val message: String = "",
-) {
-  fun encode(): ByteArray {
-    val msgBytes = message.toByteArray(StandardCharsets.UTF_8)
-    val buf = ByteBuffer.allocate(1 + 2 + msgBytes.size).order(ByteOrder.BIG_ENDIAN)
-    buf.put(if (authenticated) 1 else 0)
-    putLengthPrefixedBytes(buf, msgBytes)
-    return buf.array()
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): AuthResultPayload {
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val ok = buf.get().toInt() != 0
-      val msg = String(readLengthPrefixedBytes(buf), StandardCharsets.UTF_8)
-      return AuthResultPayload(ok, msg)
-    }
-  }
-}
-
-data class AudioFramePayload(
-  val timestampMicros: Long,
-  val codec: AudioCodec,
-  val sampleCount: Int,
-  val audioBytes: ByteArray,
-) {
-  fun encode(): ByteArray {
-    val buf = ByteBuffer.allocate(8 + 1 + 2 + audioBytes.size).order(ByteOrder.BIG_ENDIAN)
-    buf.putLong(timestampMicros)
-    buf.put(codec.wireCode)
-    buf.putShort(sampleCount.toShort())
-    buf.put(audioBytes)
-    return buf.array()
-  }
-
-  override fun equals(other: Any?): Boolean {
-    if (this === other) return true
-    if (other !is AudioFramePayload) return false
-    return timestampMicros == other.timestampMicros &&
-      codec == other.codec &&
-      sampleCount == other.sampleCount &&
-      audioBytes.contentEquals(other.audioBytes)
-  }
-
-  override fun hashCode(): Int {
-    var result = timestampMicros.hashCode()
-    result = 31 * result + codec.hashCode()
-    result = 31 * result + sampleCount
-    result = 31 * result + audioBytes.contentHashCode()
-    return result
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): AudioFramePayload {
-      if (bytes.size < 11) throw ProtocolException("Audio frame payload too short: ${bytes.size}")
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      val ts = buf.long
-      val codecByte = buf.get()
-      val codec =
-        AudioCodec.entries.firstOrNull { it.wireCode == codecByte }
-          ?: throw ProtocolException("Unknown audio frame codec: $codecByte")
-      val sampleCount = buf.short.toInt() and 0xFFFF
-      val audio = ByteArray(buf.remaining())
-      buf.get(audio)
-      return AudioFramePayload(ts, codec, sampleCount, audio)
-    }
-  }
-}
-
-data class PingPayload(
-  val pingId: Int,
-  val clientTimestampMicros: Long,
-) {
-  fun encode(): ByteArray {
-    val buf = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
-    buf.putInt(pingId)
-    buf.putLong(clientTimestampMicros)
-    return buf.array()
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): PingPayload {
-      if (bytes.size < 12) throw ProtocolException("Invalid PING payload size: ${bytes.size}")
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      return PingPayload(buf.int, buf.long)
-    }
-  }
-}
-
-data class PongPayload(
-  val pingId: Int,
-  val clientTimestampMicros: Long,
-  val receiverQueueDepthFrames: Int,
-  val receiverDroppedFrames: Long,
-) {
-  fun encode(): ByteArray {
-    val buf = ByteBuffer.allocate(18).order(ByteOrder.BIG_ENDIAN)
-    buf.putInt(pingId)
-    buf.putLong(clientTimestampMicros)
-    buf.putShort(receiverQueueDepthFrames.toShort())
-    buf.putInt(receiverDroppedFrames.toInt())
-    return buf.array()
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): PongPayload {
-      if (bytes.size < 18) throw ProtocolException("Invalid PONG payload size: ${bytes.size}")
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      return PongPayload(
-        pingId = buf.int,
-        clientTimestampMicros = buf.long,
-        receiverQueueDepthFrames = buf.short.toInt() and 0xFFFF,
-        receiverDroppedFrames = buf.int.toLong() and 0xFFFF_FFFFL,
-      )
-    }
-  }
-}
-
-enum class ControlCommand(val code: Byte) {
-  SET_MUTED(0x01),
-  SET_UNMUTED(0x02),
-  RECONFIGURE_AUDIO(0x03);
-
-  companion object {
-    fun fromCode(code: Byte): ControlCommand =
-      entries.firstOrNull { it.code == code }
-        ?: throw ProtocolException("Unknown control command: $code")
-  }
-}
-
-data class ControlPayload(
-  val command: ControlCommand,
-  val param1: Int = 0,
-  val param2: Int = 0,
-) {
-  fun encode(): ByteArray {
-    val buf = ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN)
-    buf.put(command.code)
-    buf.putInt(param1)
-    buf.putInt(param2)
-    return buf.array()
-  }
-
-  companion object {
-    fun decode(bytes: ByteArray): ControlPayload {
-      if (bytes.size < 9) throw ProtocolException("Invalid CONTROL payload size: ${bytes.size}")
-      val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-      return ControlPayload(ControlCommand.fromCode(buf.get()), buf.int, buf.int)
-    }
-  }
-}
-
-private fun putLengthPrefixedBytes(buf: ByteBuffer, data: ByteArray) {
-  require(data.size <= 65_535) { "Field exceeds max 65535 bytes" }
-  buf.putShort(data.size.toShort())
-  buf.put(data)
-}
-
-private fun readLengthPrefixedBytes(buf: ByteBuffer): ByteArray {
-  if (buf.remaining() < 2) throw ProtocolException("Unexpected end of payload reading length")
-  val len = buf.short.toInt() and 0xFFFF
-  if (buf.remaining() < len) {
-    throw ProtocolException("Payload truncated: expected $len bytes, got ${buf.remaining()}")
-  }
-  val out = ByteArray(len)
-  buf.get(out)
-  return out
+  inline fun <reified T> decodeBody(envelope: ControlEnvelope): T =
+    json.decodeFromJsonElement<T>(envelope.body)
 }
