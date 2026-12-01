@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">PhoneMic</string>
+    <string name="notification_channel_name">Live Microphone Streaming</string>
+    <string name="notification_channel_description">Indicates when PhoneMic is actively capturing and streaming microphone audio to a computer.</string>
+    <string name="action_mute">Mute</string>
+    <string name="action_unmute">Unmute</string>
+    <string name="action_stop">Stop</string>
+</resources>
