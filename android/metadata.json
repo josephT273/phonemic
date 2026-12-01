@@ -1,0 +1,6 @@
+{
+  "name": "PhoneMic",
+  "description": "Turn an Android smartphone into a low-latency wired or wireless PC microphone over USB, Wi-Fi, or Bluetooth.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

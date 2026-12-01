@@ -1,0 +1,77 @@
+{
+  "protocol": "PHM1",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "crypto": {
+    "client_ed25519_seed_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+    "client_ed25519_pubkey_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "server_ed25519_seed_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+    "server_ed25519_pubkey_hex": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    "client_x25519_priv_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "client_x25519_pub_hex": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+    "server_x25519_priv_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "server_x25519_pub_hex": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+    "shared_secret_hex": "9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056",
+    "client_nonce_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "server_nonce_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "c2s_key_hex": "1402aa4c81a3d63b53cd158c0a698e6932fe684ca31fc9d968296a55a6a5e890",
+    "s2c_key_hex": "0aa75793bb3c5074b9558e558c7e4272d9228f319af082ae35597ba6d29749b2",
+    "sas_code": "630458",
+    "signatures": {
+      "device_id": "11111111-2222-4333-8444-555555555555",
+      "device_name": "Pixel Test",
+      "pair_request_msg_utf8": "11111111-2222-4333-8444-555555555555:Pixel Test:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "pair_request_sig_hex": "f9a6fabcfe3558cceaccc9f96d2bbf4cb86c30245db7d394b40273f12fe5c7c512e2d5b12071872fa80696b5ebae285217916b949598a40caae454a72f1bba0e",
+      "challenge_nonce_hex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "pair_confirm_sig_hex": "6fa5494d7854bc95cfdf5827968baedfba333721527140e385aa519b7c63b97a844e4a69d4202eb327920ad72a8c6409453ca247d6803e4f1d2a746086eeb00b",
+      "auth_nonce_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "auth_response_msg_utf8": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "auth_response_sig_hex": "2f5d30a34516bf0dc75aedde1e1afc00e429e40631f9c2fb142eeb5bea7d02239f1297897395e1d957655b3dc8868adcff5473bb81974f8286772bf672cbf706"
+    }
+  },
+  "frames": {
+    "c2s_encrypted_audio_frame": {
+      "sequence": 42,
+      "timestamp_us": 1700000000123,
+      "flags": 5,
+      "msg_type": 48,
+      "header_hex": "50484d31000100000530000000000000002a0000018bcfe5687b0000001e",
+      "nonce_hex": "43325331000000000000002a",
+      "plaintext_audio_payload_hex": "0200300103c0f8fffe0102030405",
+      "ciphertext_hex": "e75bc764f6dff3de95b95a571f26369d75008bf95482ee22699d5f85cb48",
+      "wire_frame_hex": "50484d31000100000530000000000000002a0000018bcfe5687b0000001ee75bc764f6dff3de95b95a571f26369d75008bf95482ee22699d5f85cb48"
+    },
+    "s2c_encrypted_heartbeat_ack": {
+      "sequence": 7,
+      "timestamp_us": 5000000,
+      "flags": 3,
+      "msg_type": 65,
+      "header_hex": "50484d31000100000341000000000000000700000000004c4b400000007e",
+      "nonce_hex": "533243310000000000000007",
+      "plaintext_json_utf8": "{\"type\":\"heartbeat_ack\",\"body\":{\"echoed_sent_at_us\":1000,\"receiver_time_us\":2000,\"jitter_ms\":5,\"underruns\":0}}",
+      "ciphertext_hex": "f1dd757fd6650c235de5958a23136a902c0284e4d9d5d85497b99417f06d5091c35acd096629bd1c3c11e83b7ecc98d56812232e721bb4d7efad23299d7af5077adf7f30d35d0f9cf0d05ddd17367361b1aec37fd172f7c32b73c590045f28c5a92f3aef5b885060febfbebf6dd9869ce7b9607c86a6acf1b7b1818dee18",
+      "wire_frame_hex": "50484d31000100000341000000000000000700000000004c4b400000007ef1dd757fd6650c235de5958a23136a902c0284e4d9d5d85497b99417f06d5091c35acd096629bd1c3c11e83b7ecc98d56812232e721bb4d7efad23299d7af5077adf7f30d35d0f9cf0d05ddd17367361b1aec37fd172f7c32b73c590045f28c5a92f3aef5b885060febfbebf6dd9869ce7b9607c86a6acf1b7b1818dee18"
+    },
+    "pcm16_44k_stereo_muted_payload": {
+      "dtx_silence": true,
+      "has_fec": false,
+      "sender_muted": true,
+      "codec": "pcm16",
+      "sample_rate_hz": 44100,
+      "channels": 2,
+      "frame_samples_per_channel": 441,
+      "data_hex": "0001ff7f00800100",
+      "payload_hex": "05012c0201b90001ff7f00800100"
+    }
+  },
+  "negative_vectors": {
+    "bad_magic_header_hex": "504d4943000100000530000000000000002a0000018bcfe5687b0000001e",
+    "unsupported_major_v2_header_hex": "50484d310002000002100000000000000001000000000000000000000000",
+    "unknown_opcode_0xff_header_hex": "50484d310001000002ff0000000000000001000000000000000000000000",
+    "oversized_payload_header_hex": "50484d310001000002100000000000000001000000000000000000010001",
+    "truncated_header_hex": "50484d31000100000530000000000000002a0000018bcfe5687b000000",
+    "tampered_aad_wire_frame_hex": "50484d31000100000730000000000000002a0000018bcfe5687b0000001ee75bc764f6dff3de95b95a571f26369d75008bf95482ee22699d5f85cb48"
+  }
+}
