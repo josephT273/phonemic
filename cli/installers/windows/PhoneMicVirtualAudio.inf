@@ -1,0 +1,46 @@
+; PhoneMic Virtual Audio Device INF Blueprint (Windows 10 / Windows 11 x64)
+; Requires a WDK-compiled & EV/WHQL-signed (or Test-Signed in test mode)
+; WaveRT/KS miniport driver (`phonemicva.sys`) exposing "PhoneMic Virtual Microphone".
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+DriverVer=12/01/2026,0.1.0.0
+CatalogFile=phonemicva.cat
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=PhoneMicModels,NTamd64
+
+[PhoneMicModels.NTamd64]
+%PhoneMicDeviceDesc%=PhoneMic_Install, ROOT\PhoneMicVirtualAudio
+
+[PhoneMic_Install.NTamd64]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAUDIO.Registration
+CopyFiles=PhoneMic_CopyFiles
+AddReg=PhoneMic_AddReg
+
+[PhoneMic_Install.NTamd64.Services]
+AddService=PhoneMicVA,0x00000002,PhoneMic_Service_Inst
+
+[PhoneMic_Service_Inst]
+DisplayName=%PhoneMicServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\phonemicva.sys
+
+[PhoneMic_CopyFiles]
+phonemicva.sys
+
+[PhoneMic_AddReg]
+HKR,,FriendlyName,,%PhoneMicFriendlyName%
+
+[Strings]
+ManufacturerName="PhoneMic Project"
+PhoneMicDeviceDesc="PhoneMic Virtual Audio Device"
+PhoneMicServiceDesc="PhoneMic Virtual Microphone Kernel Driver"
+PhoneMicFriendlyName="PhoneMic Virtual Microphone"

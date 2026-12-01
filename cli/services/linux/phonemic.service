@@ -1,0 +1,17 @@
+[Unit]
+Description=PhoneMic Desktop Virtual Microphone Receiver
+Documentation=https://github.com/t273/phonemic-desktop
+After=network-online.target pipewire.service pipewire-pulse.service wireplumber.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/phonemic run-daemon
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+LimitNOFILE=4096
+
+[Install]
+WantedBy=default.target

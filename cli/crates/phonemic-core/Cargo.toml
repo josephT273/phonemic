@@ -1,0 +1,27 @@
+[package]
+name = "phonemic-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+phonemic-audio = { workspace = true }
+phonemic-config = { workspace = true }
+phonemic-discovery = { workspace = true }
+phonemic-platform-linux = { workspace = true }
+phonemic-protocol = { workspace = true }
+phonemic-security = { workspace = true }
+phonemic-transport = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+phonemic-codec = { workspace = true }
+phonemic-diagnostics = { workspace = true }

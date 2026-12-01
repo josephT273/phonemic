@@ -1,0 +1,29 @@
+[package]
+name = "phonemic-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "phonemic"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+phonemic-config = { workspace = true }
+phonemic-core = { workspace = true }
+phonemic-diagnostics = { workspace = true }
+phonemic-discovery = { workspace = true }
+phonemic-platform-linux = { workspace = true }
+phonemic-platform-macos = { workspace = true }
+phonemic-platform-windows = { workspace = true }
+phonemic-protocol = { workspace = true }
+phonemic-security = { workspace = true }
+phonemic-transport = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
