@@ -14,6 +14,7 @@ members = [
     "crates/phonemic-platform-macos",
     "crates/phonemic-core",
     "crates/phonemic-cli",
+    "crates/phonemic-gui",
 ]
 
 [workspace.package]
@@ -60,3 +61,4 @@ phonemic-platform-linux = { path = "crates/phonemic-platform-linux" }
 phonemic-platform-windows = { path = "crates/phonemic-platform-windows" }
 phonemic-platform-macos = { path = "crates/phonemic-platform-macos" }
 phonemic-core = { path = "crates/phonemic-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

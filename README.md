@@ -35,6 +35,7 @@ The phone also discovers receivers, pairs with them, reconnects after a link dro
 | Security | Ed25519 identity keys, ephemeral X25519 key exchange, HKDF-SHA256 directional keys, ChaCha20-Poly1305 AEAD, replay protection, 6-digit SAS pairing and Android Keystore-protected trust data. |
 | Reliability | Transport disconnect reporting, serialized connection attempts, generation ids that discard stale handshakes, exponential-backoff reconnection, heartbeat acknowledgement timeouts and audio-focus-aware capture. |
 | Desktop receiver | Headless Rust daemon and CLI with virtual microphone backends for Linux, Windows and macOS (platform status differs). |
+| Desktop GUI | Native egui/eframe application (`phonemic-gui`) that manages the running receiver over the local control socket: overview, audio, devices, connection, settings and diagnostics. |
 
 ---
 
@@ -51,6 +52,17 @@ The phone also discovers receivers, pairs with them, reconnects after a link dro
 ### Rust desktop receiver and CLI
 
 `phonemic` is a workspace with protocol, security, codec, audio, transport, discovery, configuration, diagnostics and platform crates. It provides commands for service management, discovery, pairing, connection, transport selection, audio control and diagnostics. See [`cli/README.md`](cli/README.md) and [`cli/docs/installation/CLI_REFERENCE.md`](cli/docs/installation/CLI_REFERENCE.md).
+
+### Rust desktop GUI
+
+`phonemic-gui` is a separate desktop binary built with egui and eframe. It is a management layer, not a second audio engine:
+
+* Runtime status comes from the running daemon through the loopback control socket (`DaemonCommand::Status`).
+* Start, stop and restart run the existing `phonemic` CLI, which owns the daemon process and the audio engine.
+* Mute and volume apply live over IPC. Format, jitter, name and address changes are saved to `config.toml` and need a receiver restart; the GUI says so and offers the restart button.
+* Paired devices come from the trust store. The GUI can list and remove devices but never shows identity public keys, private keys or pairing secrets.
+* Background threads handle IPC, file reads, config saves and diagnostics so the render loop never blocks.
+* The GUI has no mandatory runtime dependency on the Android app and the CLI still works without the GUI.
 
 ### USB, Wi-Fi and Bluetooth
 
@@ -163,6 +175,7 @@ Key decisions:
 ```mermaid
 flowchart LR
     CLI["phonemic-cli\ncommands, daemon lifecycle"]
+    GUI["phonemic-gui\negui management app"]
     CORE["phonemic-core\nsession orchestration"]
     PROTO["phonemic-protocol\nPHM1 framing + messages"]
     SEC["phonemic-security\nEd25519 / X25519 / AEAD / TrustStore"]
@@ -175,6 +188,8 @@ flowchart LR
     WIN["phonemic-platform-windows"]
     MAC["phonemic-platform-macos"]
 
+    GUI -->|loopback control IPC| CORE
+    GUI -->|start / stop| CLI
     CLI --> CORE
     CORE --> PROTO
     CORE --> SEC
@@ -228,6 +243,7 @@ sequenceDiagram
 | Android storage | Preferences DataStore 1.1.7, Android Keystore |
 | Android audio | `AudioRecord`, `MediaCodec` (Opus), `AudioEffect` family |
 | Desktop | Rust 2021 edition, Tokio, Clap 4, Serde, `chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `hkdf`, `sha2`, `opus1`, `socket2`, `tracing`, `thiserror` |
+| Desktop GUI | `eframe` 0.31 / `egui` 0.31 (glow renderer, X11 and Wayland on Linux), Tokio current-thread runtime for IPC, `serde_json`, `toml` |
 
 ### Android modules
 
@@ -265,7 +281,7 @@ sequenceDiagram
 │   ├── ARCHITECTURE.md          Module and protocol notes
 │   └── README.md                Android build notes
 ├── cli/                         Rust workspace
-│   ├── crates/                  Receiver crates
+│   ├── crates/                  Receiver crates (includes `phonemic-gui`)
 │   ├── docs/                    Protocol, security, installation, troubleshooting
 │   ├── installers/              Platform installer assets
 │   ├── services/                Service definitions
@@ -278,6 +294,7 @@ Important entry points:
 
 * Android: `android/app/src/main/java/com/example/MainActivity.kt`, `com/t273/mic/ui/PhoneMicApp.kt`, `com/t273/mic/service/PhoneMicForegroundService.kt`.
 * Desktop: `cli/crates/phonemic-cli/src/main.rs`, `cli/crates/phonemic-core/src/lib.rs`.
+* Desktop GUI: `cli/crates/phonemic-gui/src/main.rs`, `app.rs`, `services/daemon_client.rs`.
 
 ---
 
@@ -338,6 +355,20 @@ cargo build --release --package phonemic-cli
 
 The binary is `cli/target/release/phonemic`. A prebuilt `cli/phonemic` may exist in a checkout; build from source when in doubt.
 
+### Desktop GUI setup
+
+```bash
+cd cli
+cargo build --release --package phonemic-gui
+./target/release/phonemic-gui            # or: cargo run -p phonemic-gui
+```
+
+On Linux the GUI needs the usual desktop libraries: OpenGL (or GLES) and `libxkbcommon` for X11/Wayland. The release build needs a C toolchain for the windowing backend.
+
+Place `phonemic` and `phonemic-gui` in the same directory. The GUI starts and stops the receiver by running `phonemic` next to its own executable. If the CLI is missing, start and stop fail with a clear message and the rest of the GUI still works.
+
+Use `--config-dir <PATH>` on either binary to work on the same isolated profile.
+
 ### Configuration directory
 
 The receiver uses the platform project directories for `com.t273`, `phonemic`, with `config.toml` and trust data inside. Override the root with `--config-dir <PATH>` for an isolated profile.
@@ -357,6 +388,23 @@ phonemic logs --lines 50
 ```
 
 Pairing is allowed by default for `start`. Use the CLI reference for service installation on Linux, Windows and macOS.
+
+### Open the desktop GUI
+
+```bash
+phonemic-gui                    # starts with the default profile
+phonemic-gui --config-dir ./dev-profile
+```
+
+1. The GUI shows **Overview** with receiver state, the active link, the virtual microphone and a live meter.
+2. Use **Start receiver** / **Stop receiver** in the sidebar or on the overview. Confirmation is required before stopping.
+3. **Audio** edits the virtual device name, sample rate, channels, frame duration, jitter buffer, volume, mute and default-source options. Volume and mute apply live; the rest needs a restart.
+4. **Devices** lists trusted Android devices and can remove one after confirmation.
+5. **Connection** sets the preferred transport, priority order, fallback rules and listening addresses, and shows real platform availability.
+6. **Settings** holds the receiver name, auto-connect, log level, theme and file locations.
+7. **Diagnostics** shows daemon state, audio metrics, platform probes, recent logs, and can copy or export a JSON report.
+
+Keyboard: `Ctrl+1` … `Ctrl+6` switch pages, `Ctrl+S` saves the current form, `Tab` moves focus and `Enter`/`Space` activate the focused control.
 
 ### Install and open the Android app
 
@@ -409,6 +457,14 @@ Settings are persisted with Preferences DataStore (`phonemic_settings`). Audio c
 
 The receiver reads `config.toml` from its platform configuration directory. See [`cli/docs/installation/CLI_REFERENCE.md`](cli/docs/installation/CLI_REFERENCE.md) for commands and [`cli/README.md`](cli/README.md) for platform support.
 
+The GUI writes the same file through one service:
+
+* Values are validated first (name length, IP address, ports, sample rate, channels, frame duration, jitter range, volume, log level, transport order). An invalid form never reaches the disk.
+* Saves are atomic: a temporary file is written and renamed, so a reader never sees half a file.
+* A lock file serializes concurrent writes, and each save re-reads the file before writing.
+* The GUI keeps its own preferences (theme, last page) in `gui-preferences.toml` next to `config.toml`.
+* Runtime state (`runtime_state.json`), the trust store and the daemon log stay daemon-owned. The GUI reads them and asks the daemon to act; it never edits them by hand.
+
 ### Environment variables
 
 The Android project template reads `.env` through the Secrets Gradle plugin. Phonemic does not require an API key. Do not commit signing keys, `my-upload-key.jks`, `debug.keystore`, or filled `.env` files.
@@ -423,6 +479,7 @@ The Android project template reads `.env` through the Secrets Gradle plugin. Pho
 * **Authentication:** pairing uses a user-verified SAS code and Ed25519 signatures. A changed receiver identity key is rejected.
 * **Trust storage:** receiver tokens and metadata are encrypted in a Keystore-protected file. No plaintext pairing token is written to disk.
 * **Network scope:** Wi-Fi has a local-network-only guard by default. It blocks public IP addresses, but local-network security still depends on the network.
+* **Local control plane:** the daemon binds its control socket to `127.0.0.1` only and writes a random per-run token to `control.token` with owner-only permissions. Every control request must present that token, so another local user cannot mute, stop or spy on the receiver. Requests and replies are size-limited and time out after a few seconds.
 * **Logs:** the six-digit SAS code is not logged. Diagnostic logs can contain receiver names, local IP addresses and error messages. Review a report before sharing it.
 * **Privacy:** audio is processed locally and sent only to the selected receiver. No analytics or cloud upload is implemented.
 
@@ -491,6 +548,8 @@ Security assessment notes: [`cli/docs/security/SECURITY_ASSESSMENT.md`](cli/docs
 * Keep PHM1 compatibility. Do not change framing, crypto or message semantics without updating both sides and the spec.
 * Add new transports by implementing `AudioTransport` and `TransportSession`, including explicit session-state reporting and idempotent cleanup.
 * Modify audio processing in `:audio`; keep native resource cleanup exception-safe and testable.
+* Keep the GUI a management layer. Never start a second audio engine in `phonemic-gui`; use IPC and the existing CLI for lifecycle actions.
+* Do not block the egui render loop with filesystem, socket or process work. Use the service worker threads and report results as events.
 * Run the smallest relevant check: `./gradlew :app:compileDebugKotlin` and `cargo check --workspace`. Do not run the receiver or install the app unless the task explicitly requires runtime verification.
 
 Further reading:
@@ -513,7 +572,10 @@ cd android
 ./gradlew :app:compileDebugKotlin
 cd ../cli
 cargo check --workspace
+cargo check -p phonemic-gui
 ```
+
+GUI and IPC tests added with the desktop management layer (not executed during the change): config validation and locked-update tests in `cli/crates/phonemic-config`, control-token tests in `cli/crates/phonemic-core`.
 
 Test suites execute application code, so the project rules for a given task decide whether they may run. Do not report a runtime result unless the tests were actually executed.
 
@@ -526,6 +588,7 @@ Test suites execute application code, so the project rules for a given task deci
 * **Bluetooth desktop SPP listener is not implemented.** Android HFP/A2DP does not expose a phone microphone as a native PC microphone. Bluetooth pairing works at the Android level, but end-to-end Bluetooth audio is not available yet.
 * **Windows and macOS virtual microphone backends are incomplete.** The Linux PipeWire path is described as implemented and live-verified in `cli/README.md`. Windows requires a signed WDK WaveRT/KS driver; macOS requires a built and notarized CoreAudio HAL plug-in.
 * **Physical-device verification of the new Compose UI was not performed.** Layout, typography, permissions and notification behaviour compile, but were not exercised on a device during this change.
+* **The desktop GUI was compiled, not launched.** `phonemic-gui` passes `cargo check` and formatting, but its window, IPC flow and controls were not exercised in this environment. The GUI also needs the `phonemic` CLI binary beside it to start or stop the receiver.
 * **Opus availability depends on the device.** API 26–28 or devices without an Opus encoder use PCM 16-bit, which uses more bandwidth.
 * **Discovery depends on the network.** mDNS and broadcast can be blocked by AP isolation, VPNs, firewalls or guest Wi-Fi.
 * **Audio quality depends on the device.** Hardware effects vary by vendor and may be unavailable or produce different results.

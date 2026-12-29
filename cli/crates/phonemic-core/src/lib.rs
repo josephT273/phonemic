@@ -24,12 +24,18 @@ use phonemic_transport::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex, RwLock};
+
+/// Maximum size of one control request line. Guards the daemon against oversized input.
+const CONTROL_MAX_LINE_BYTES: u64 = 8 * 1024;
+/// Timeout for one local control round trip.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -85,10 +91,20 @@ pub enum DaemonCommand {
     Disconnect,
 }
 
+/// Envelope for one control request. The token proves the caller can read the daemon's
+/// private token file, which only the local user account can do.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlRequest {
+    pub token: String,
+    pub command: DaemonCommand,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonReply {
     pub ok: bool,
     pub message: String,
+    #[serde(default)]
+    pub code: String,
     pub state: Option<RuntimeState>,
 }
 
@@ -650,6 +666,16 @@ pub async fn run_receiver_daemon(
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").await?;
     let ctrl_addr = ctrl_listener.local_addr()?;
 
+    // Loopback binding plus a user-only token file keeps the control plane local and
+    // readable only by the account that runs the receiver.
+    let control_token = Arc::new(random_hex_32());
+    if let Err(err) = write_control_token(&paths.control_token_file, &control_token) {
+        tracing::warn!(error = %err, "unable to write control token file");
+        return Err(CoreError::Control(format!(
+            "unable to write control token file: {err}"
+        )));
+    }
+
     let engine = Arc::new(Mutex::new(AudioEngine::new(AudioEngineConfig {
         output_sample_rate_hz: cfg.audio.sample_rate_hz,
         output_channels: cfg.audio.channels,
@@ -718,6 +744,7 @@ pub async fn run_receiver_daemon(
     let ctrl_sink = sink.clone();
     let ctrl_shutdown_tx = shutdown_tx.clone();
     let ctrl_disconnect_tx = disconnect_tx.clone();
+    let ctrl_token = control_token.clone();
     let mut ctrl_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
         loop {
@@ -734,8 +761,9 @@ pub async fn run_receiver_daemon(
                         let sk = ctrl_sink.clone();
                         let sd = ctrl_shutdown_tx.clone();
                         let dc = ctrl_disconnect_tx.clone();
+                        let token = ctrl_token.clone();
                         tokio::spawn(async move {
-                            handle_control_client(stream, st, eng, sk, sd, dc).await;
+                            handle_control_client(stream, st, eng, sk, sd, dc, token).await;
                         });
                     }
                 }
@@ -799,6 +827,7 @@ pub async fn run_receiver_daemon(
         persist_state(&paths, &s);
     }
     let _ = fs::remove_file(&paths.pid_file);
+    let _ = fs::remove_file(&paths.control_token_file);
     Ok(())
 }
 
@@ -938,66 +967,154 @@ async fn handle_control_client(
     sink: Arc<Mutex<PlatformVirtualMicSink>>,
     shutdown_tx: watch::Sender<bool>,
     disconnect_tx: watch::Sender<bool>,
+    control_token: Arc<String>,
 ) {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    if let Ok(Some(line)) = lines.next_line().await {
-        let reply = match serde_json::from_str::<DaemonCommand>(&line) {
-            Ok(DaemonCommand::Status) => {
-                let mut st = state.read().await.clone();
-                st.audio_metrics = Some(engine.lock().await.metrics_snapshot());
-                DaemonReply {
-                    ok: true,
-                    message: "ok".into(),
-                    state: Some(st),
-                }
+    let mut lines = BufReader::new(reader.take(CONTROL_MAX_LINE_BYTES)).lines();
+    let reply = match lines.next_line().await {
+        Ok(Some(line)) => match serde_json::from_str::<ControlRequest>(&line) {
+            Ok(req) if tokens_match(&control_token, &req.token) => {
+                apply_control_command(
+                    req.command,
+                    &state,
+                    &engine,
+                    &sink,
+                    &shutdown_tx,
+                    &disconnect_tx,
+                )
+                .await
             }
-            Ok(DaemonCommand::Stop) => {
-                let _ = shutdown_tx.send(true);
-                DaemonReply {
-                    ok: true,
-                    message: "stopping daemon".into(),
-                    state: None,
-                }
+            Ok(_) => control_error("unauthorized", "control token rejected"),
+            Err(e) => control_error("invalid_request", &format!("invalid command: {e}")),
+        },
+        Ok(None) => control_error("invalid_request", "empty control request"),
+        Err(e) => control_error(
+            "invalid_request",
+            &format!("unreadable control request: {e}"),
+        ),
+    };
+
+    let mut payload = match serde_json::to_string(&reply) {
+        Ok(json) => json,
+        Err(_) => return,
+    };
+    payload.push('\n');
+    let _ = writer.write_all(payload.as_bytes()).await;
+    let _ = writer.flush().await;
+}
+
+async fn apply_control_command(
+    command: DaemonCommand,
+    state: &Arc<RwLock<RuntimeState>>,
+    engine: &Arc<Mutex<AudioEngine>>,
+    sink: &Arc<Mutex<PlatformVirtualMicSink>>,
+    shutdown_tx: &watch::Sender<bool>,
+    disconnect_tx: &watch::Sender<bool>,
+) -> DaemonReply {
+    match command {
+        DaemonCommand::Status => {
+            let mut st = state.read().await.clone();
+            st.audio_metrics = Some(engine.lock().await.metrics_snapshot());
+            DaemonReply {
+                ok: true,
+                message: "ok".into(),
+                code: "ok".into(),
+                state: Some(st),
             }
-            Ok(DaemonCommand::Mute { muted }) => {
-                engine.lock().await.set_muted(muted);
-                sink.lock().await.set_muted(muted);
-                DaemonReply {
-                    ok: true,
-                    message: if muted { "muted" } else { "unmuted" }.into(),
-                    state: None,
-                }
-            }
-            Ok(DaemonCommand::SetVolume { volume }) => {
-                engine.lock().await.set_volume(volume);
-                sink.lock().await.set_volume(volume);
-                DaemonReply {
-                    ok: true,
-                    message: format!("volume set to {:.0}%", volume.clamp(0.0, 2.0) * 100.0),
-                    state: None,
-                }
-            }
-            Ok(DaemonCommand::Disconnect) => {
-                let _ = disconnect_tx.send(true);
-                engine.lock().await.reset();
-                DaemonReply {
-                    ok: true,
-                    message: "active session disconnected".into(),
-                    state: None,
-                }
-            }
-            Err(e) => DaemonReply {
-                ok: false,
-                message: format!("invalid command: {e}"),
+        }
+        DaemonCommand::Stop => {
+            let _ = shutdown_tx.send(true);
+            DaemonReply {
+                ok: true,
+                message: "stopping daemon".into(),
+                code: "ok".into(),
                 state: None,
-            },
-        };
-        if let Ok(json) = serde_json::to_string(&reply) {
-            let _ = writer.write_all(json.as_bytes()).await;
-            let _ = writer.write_all(b"\n").await;
+            }
+        }
+        DaemonCommand::Mute { muted } => {
+            engine.lock().await.set_muted(muted);
+            sink.lock().await.set_muted(muted);
+            DaemonReply {
+                ok: true,
+                message: if muted { "muted" } else { "unmuted" }.into(),
+                code: "ok".into(),
+                state: None,
+            }
+        }
+        DaemonCommand::SetVolume { volume } => {
+            if !volume.is_finite() || !(0.0..=2.0).contains(&volume) {
+                return control_error(
+                    "invalid_argument",
+                    "volume must be a number between 0.0 and 2.0",
+                );
+            }
+            engine.lock().await.set_volume(volume);
+            sink.lock().await.set_volume(volume);
+            DaemonReply {
+                ok: true,
+                message: format!("volume set to {:.0}%", volume * 100.0),
+                code: "ok".into(),
+                state: None,
+            }
+        }
+        DaemonCommand::Disconnect => {
+            let _ = disconnect_tx.send(true);
+            engine.lock().await.reset();
+            DaemonReply {
+                ok: true,
+                message: "active session disconnected".into(),
+                code: "ok".into(),
+                state: None,
+            }
         }
     }
+}
+
+fn control_error(code: &str, message: &str) -> DaemonReply {
+    DaemonReply {
+        ok: false,
+        message: message.to_string(),
+        code: code.to_string(),
+        state: None,
+    }
+}
+
+/// Compare secrets without an early exit, so timing does not leak a prefix match.
+fn tokens_match(expected: &str, provided: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = provided.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_control_token(path: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn persist_state(paths: &AppPaths, state: &RuntimeState) {
@@ -1014,6 +1131,23 @@ pub fn read_runtime_state(paths: &AppPaths) -> Option<RuntimeState> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Read the local control token written by the running daemon.
+pub fn read_control_token(paths: &AppPaths) -> Result<String, CoreError> {
+    let raw = fs::read_to_string(&paths.control_token_file).map_err(|e| {
+        CoreError::Control(format!(
+            "control token unavailable ({}): {e}",
+            paths.control_token_file.display()
+        ))
+    })?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err(CoreError::Control("control token file is empty".into()));
+    }
+    Ok(token)
+}
+
+/// Send one command to the local daemon. Every step is bounded by a timeout, so a
+/// wedged daemon can never block the caller (GUI or CLI) forever.
 pub async fn send_daemon_command(
     paths: &AppPaths,
     cmd: DaemonCommand,
@@ -1021,15 +1155,35 @@ pub async fn send_daemon_command(
     let st = read_runtime_state(paths)
         .filter(|s| s.running)
         .ok_or_else(|| CoreError::Control("phonemic daemon is not running".into()))?;
-    let mut stream = TcpStream::connect(&st.control_addr).await?;
-    let payload = serde_json::to_string(&cmd).map_err(|e| CoreError::Control(e.to_string()))?;
-    stream.write_all(payload.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
+    let token = read_control_token(paths)?;
+    let request = ControlRequest {
+        token,
+        command: cmd,
+    };
+    let mut payload =
+        serde_json::to_string(&request).map_err(|e| CoreError::Control(e.to_string()))?;
+    payload.push('\n');
 
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).await?;
-    serde_json::from_str::<DaemonReply>(&line).map_err(|e| CoreError::Control(e.to_string()))
+    let mut stream = tokio::time::timeout(CONTROL_TIMEOUT, TcpStream::connect(&st.control_addr))
+        .await
+        .map_err(|_| CoreError::Control("timed out connecting to the daemon".into()))??;
+
+    let line = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await?;
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.take(CONTROL_MAX_LINE_BYTES));
+        reader.read_line(&mut line).await?;
+        Ok::<String, std::io::Error>(line)
+    })
+    .await
+    .map_err(|_| CoreError::Control("timed out waiting for the daemon reply".into()))??;
+
+    if line.trim().is_empty() {
+        return Err(CoreError::Control("daemon closed the connection".into()));
+    }
+    serde_json::from_str::<DaemonReply>(&line)
+        .map_err(|e| CoreError::Control(format!("malformed daemon reply: {e}")))
 }
 
 #[cfg(test)]
@@ -1038,6 +1192,32 @@ mod tests {
     use phonemic_codec::AudioEncoder;
     use phonemic_protocol::{AudioCodec, AudioFormatSpec};
     use phonemic_transport::ReceiverListener;
+
+    #[test]
+    fn control_tokens_must_match_exactly() {
+        assert!(tokens_match("abc123", "abc123"));
+        assert!(!tokens_match("abc123", "abc124"));
+        assert!(!tokens_match("abc123", "abc12"));
+        assert!(!tokens_match("abc123", ""));
+    }
+
+    #[test]
+    fn control_token_file_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("phonemic_token_{}", Uuid::new_v4()));
+        let paths = AppPaths::from_root(&dir);
+        write_control_token(&paths.control_token_file, "secret-token").unwrap();
+        assert_eq!(read_control_token(&paths).unwrap(), "secret-token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.control_token_file)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn end_to_end_authenticated_encrypted_audio_session() {
