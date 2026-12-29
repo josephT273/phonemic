@@ -39,6 +39,21 @@ enum class AudioSourceMode(val label: String, val description: String) {
   ),
 }
 
+enum class AudioQualityPreset(val label: String, val description: String) {
+  CLEAR_VOICE(
+    "Clear voice",
+    "Balanced clarity and low delay for calls, Discord and Zoom.",
+  ),
+  STUDIO(
+    "Studio",
+    "Higher bitrate with hardware processing off for recording and streaming.",
+  ),
+  BATTERY_SAVER(
+    "Battery & data saver",
+    "Lower sample rate and bitrate for long calls on Wi-Fi or Bluetooth.",
+  ),
+}
+
 data class AudioConfig(
   val sampleRate: SampleRate = SampleRate.HZ_48000,
   val channelCount: Int = 1,

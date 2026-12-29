@@ -17,6 +17,7 @@ import com.t273.mic.diagnostics.DiagnosticsRecorder
 import com.t273.mic.protocol.ProtocolPacket
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
+import com.t273.mic.transport.TransportSessionState
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.util.UUID
@@ -184,6 +185,8 @@ private class BluetoothRfcommSession(
 ) : TransportSession {
   override val transportType: TransportType = TransportType.BLUETOOTH
   private val openFlag = AtomicBoolean(true)
+  private val closeRequested = AtomicBoolean(false)
+  private val resourcesReleased = AtomicBoolean(false)
   override val isOpen: Boolean
     get() = openFlag.get() && socket.isConnected
 
@@ -191,6 +194,9 @@ private class BluetoothRfcommSession(
   private val writeMutex = Mutex()
   private val input = BufferedInputStream(socket.inputStream, 8_192)
   private val output = BufferedOutputStream(socket.outputStream, 8_192)
+
+  private val _sessionState = MutableStateFlow<TransportSessionState>(TransportSessionState.Connected)
+  override val sessionState: StateFlow<TransportSessionState> = _sessionState.asStateFlow()
 
   private val _incomingPackets =
     MutableSharedFlow<ProtocolPacket>(
@@ -207,11 +213,30 @@ private class BluetoothRfcommSession(
           _incomingPackets.emit(ProtocolPacket.readFromStream(input))
         }
       } catch (e: Exception) {
-        if (openFlag.get()) {
-          diagnostics.warn("Bluetooth", "RFCOMM read loop ended", e.message)
-          openFlag.set(false)
+        if (!closeRequested.get()) {
+          val reason = e.message ?: e::class.simpleName ?: "Bluetooth RFCOMM read failed"
+          diagnostics.warn("Bluetooth", "RFCOMM read loop ended", reason)
+          publishClosed(reason, expected = false)
         }
+      } finally {
+        if (!closeRequested.get()) releaseResources()
       }
+    }
+  }
+
+  private fun publishClosed(reason: String?, expected: Boolean) {
+    openFlag.set(false)
+    val previous = _sessionState.value
+    if (previous is TransportSessionState.Closed && previous.expected) return
+    _sessionState.value = TransportSessionState.Closed(reason, expected)
+  }
+
+  private suspend fun releaseResources() {
+    if (!resourcesReleased.compareAndSet(false, true)) return
+    withContext(Dispatchers.IO) {
+      runCatching { input.close() }
+      runCatching { output.close() }
+      runCatching { socket.close() }
     }
   }
 
@@ -226,9 +251,8 @@ private class BluetoothRfcommSession(
   override suspend fun sendAudioPacket(packet: ProtocolPacket) = sendControlPacket(packet)
 
   override suspend fun close() {
-    if (!openFlag.getAndSet(false)) return
-    withContext(Dispatchers.IO) {
-      runCatching { socket.close() }
-    }
+    closeRequested.set(true)
+    publishClosed("Session closed by the app", expected = true)
+    releaseResources()
   }
 }

@@ -32,10 +32,23 @@ import kotlinx.coroutines.launch
 
 class PhoneMicForegroundService : Service() {
 
-  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  // Default, not Main: start/stop do blocking native work and onDestroy may wait for them.
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private var observerJob: Job? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
+
+  /** True once this service instance accepted a START command. */
+  @Volatile private var startRequested = false
+
+  /** True after capture actually left IDLE. Protects against the initial StateFlow value. */
+  @Volatile private var observedActiveState = false
+
+  /** True while the service is tearing down; blocks duplicate shutdown work. */
+  @Volatile private var shuttingDown = false
+
+  /** Incremented on every accepted START so a late teardown cannot stop a newer start. */
+  @Volatile private var serviceGeneration = 0L
 
   override fun onCreate() {
     super.onCreate()
@@ -46,21 +59,19 @@ class PhoneMicForegroundService : Service() {
     val container = (application as PhoneMicApplication).container
     when (intent?.action) {
       ACTION_STOP -> {
-        serviceScope.launch {
-          container.stopMicrophoneCapture()
-          stopForegroundCompat()
-          stopSelf()
-        }
+        shutdownService(stopCapturedMicrophone = true)
         return START_NOT_STICKY
       }
       ACTION_TOGGLE_MUTE -> {
-        serviceScope.launch {
-          val currentlyMuted = container.settingsRepository.settings.value.audioConfig.muted
-          container.setMuted(!currentlyMuted)
-        }
+        serviceScope.launch { container.toggleMuted() }
         return START_STICKY
       }
       ACTION_START, null -> {
+        if (startRequested && !shuttingDown) {
+          // Repeated START commands must not create duplicated startup work.
+          return START_STICKY
+        }
+
         val hasMicPerm =
           ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -72,10 +83,20 @@ class PhoneMicForegroundService : Service() {
           stopSelf()
           return START_NOT_STICKY
         }
+
+        shuttingDown = false
+        serviceGeneration += 1
+        startRequested = true
+        observedActiveState = false
         acquireStreamingLocks()
         startForegroundWithType()
         observeStateForNotification()
-        serviceScope.launch { container.startMicrophoneCapture() }
+        serviceScope.launch {
+          val started = container.startMicrophoneCapture()
+          if (!started) {
+            shutdownService(stopCapturedMicrophone = false)
+          }
+        }
         return START_STICKY
       }
     }
@@ -83,7 +104,12 @@ class PhoneMicForegroundService : Service() {
   }
 
   private fun startForegroundWithType() {
-    val notification = buildNotification(isMuted = false, subtitle = "Preparing microphone…")
+    val notification =
+      buildNotification(
+        isMuted = false,
+        subtitle = "Preparing microphone…",
+        title = "Phonemic microphone",
+      )
     val fgsType =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -108,11 +134,27 @@ class PhoneMicForegroundService : Service() {
             Triple(micState, connState, settings.audioConfig.muted)
           }
           .collect { (micState, connState, muted) ->
-            if (micState == MicStreamState.IDLE) {
-              stopForegroundCompat()
-              stopSelf()
-              return@collect
+            if (micState != MicStreamState.IDLE) {
+              observedActiveState = true
             }
+
+            when (micState) {
+              MicStreamState.ERROR -> {
+                diagnostics(container, "Microphone error state reached")
+                shutdownService(stopCapturedMicrophone = true)
+                return@collect
+              }
+              MicStreamState.IDLE -> {
+                // Only a transition back to IDLE after real activity ends the service. The
+                // initial StateFlow value is ignored so startup is never cancelled.
+                if (startRequested && observedActiveState && !shuttingDown) {
+                  shutdownService(stopCapturedMicrophone = false)
+                }
+                return@collect
+              }
+              else -> Unit
+            }
+
             val subtitle =
               when (connState) {
                 is ConnectionState.Connected ->
@@ -132,12 +174,27 @@ class PhoneMicForegroundService : Service() {
                   if (muted) "Mic active (muted) • Waiting for receiver"
                   else "Mic live • Waiting for receiver"
               }
-            nm.notify(NOTIFICATION_ID, buildNotification(muted, subtitle))
+            val title =
+              when (micState) {
+                MicStreamState.STARTING -> "Phonemic microphone — Starting"
+                MicStreamState.STOPPING -> "Phonemic microphone — Stopping"
+                MicStreamState.PAUSED_AUDIO_FOCUS -> "Phonemic microphone — Paused"
+                else -> if (muted) "Phonemic microphone — Muted" else "Phonemic microphone — Live"
+              }
+            runCatching { nm.notify(NOTIFICATION_ID, buildNotification(muted, subtitle, title)) }
           }
       }
   }
 
-  private fun buildNotification(isMuted: Boolean, subtitle: String): Notification {
+  private fun diagnostics(container: com.t273.mic.di.PhoneMicContainer, message: String) {
+    container.diagnostics.error("Service", message)
+  }
+
+  private fun buildNotification(
+    isMuted: Boolean,
+    subtitle: String,
+    title: String,
+  ): Notification {
     val openAppIntent =
       PendingIntent.getActivity(
         this,
@@ -167,9 +224,7 @@ class PhoneMicForegroundService : Service() {
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle(
-        if (isMuted) "PhoneMic — Microphone Muted" else "PhoneMic — Microphone Live"
-      )
+      .setContentTitle(title)
       .setContentText(subtitle)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
@@ -239,9 +294,33 @@ class PhoneMicForegroundService : Service() {
     }
   }
 
-  private fun stopForegroundCompat() {
-    releaseStreamingLocks()
-    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+  /**
+   * Central teardown. Runs at most once per service lifetime.
+   *
+   * @param stopCapturedMicrophone true for explicit stop/error paths; false when capture already
+   * reported IDLE itself.
+   */
+  private fun shutdownService(stopCapturedMicrophone: Boolean) {
+    if (shuttingDown) return
+    shuttingDown = true
+    startRequested = false
+    val teardownGeneration = serviceGeneration
+    observerJob?.cancel()
+    observerJob = null
+
+    val container = (application as PhoneMicApplication).container
+    serviceScope.launch {
+      if (stopCapturedMicrophone) {
+        container.stopMicrophoneCapture()
+      }
+      if (teardownGeneration != serviceGeneration) {
+        // A newer START arrived while teardown was running; keep the service alive.
+        return@launch
+      }
+      releaseStreamingLocks()
+      ServiceCompat.stopForeground(this@PhoneMicForegroundService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+      stopSelf()
+    }
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
@@ -253,8 +332,15 @@ class PhoneMicForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    val container = (application as PhoneMicApplication).container
+    if (container.micStreamState.value != MicStreamState.IDLE) {
+      // The service is genuinely terminating, so capture must not outlive it. A stop that was
+      // already in flight may have been cancelled with serviceScope, so block until it finishes.
+      container.stopMicrophoneCaptureBlocking()
+    }
     releaseStreamingLocks()
     observerJob?.cancel()
+    observerJob = null
     serviceScope.cancel()
     super.onDestroy()
   }

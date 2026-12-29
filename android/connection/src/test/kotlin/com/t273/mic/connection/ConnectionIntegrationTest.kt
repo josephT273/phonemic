@@ -2,6 +2,7 @@ package com.t273.mic.connection
 
 import com.t273.mic.audio.AudioBufferSnapshot
 import com.t273.mic.audio.AudioCaptureEngine
+import com.t273.mic.audio.AudioCaptureState
 import com.t273.mic.audio.EncodedAudioFrame
 import com.t273.mic.core.model.AudioCodec
 import com.t273.mic.core.model.AudioConfig
@@ -36,6 +37,7 @@ import com.t273.mic.settings.InMemorySettingsRepository
 import com.t273.mic.settings.PhoneMicSettings
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
+import com.t273.mic.transport.TransportSessionState
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -69,6 +71,9 @@ class ConnectionIntegrationTest {
 
     private val _bufferSnapshot = MutableStateFlow(AudioBufferSnapshot())
     override val bufferSnapshot: StateFlow<AudioBufferSnapshot> = _bufferSnapshot.asStateFlow()
+
+    private val _captureState = MutableStateFlow<AudioCaptureState>(AudioCaptureState.Idle)
+    override val captureState: StateFlow<AudioCaptureState> = _captureState.asStateFlow()
 
     override var activeCodec: AudioCodec = AudioCodec.OPUS
 
@@ -143,6 +148,10 @@ class ConnectionIntegrationTest {
     private val openFlag = AtomicBoolean(true)
     override val isOpen: Boolean
       get() = openFlag.get()
+
+    private val _sessionState =
+      MutableStateFlow<TransportSessionState>(TransportSessionState.Connected)
+    override val sessionState: StateFlow<TransportSessionState> = _sessionState.asStateFlow()
 
     private val _incoming =
       kotlinx.coroutines.channels.Channel<ProtocolPacket>(
@@ -303,17 +312,15 @@ class ConnectionIntegrationTest {
     }
 
     suspend fun simulateUnexpectedDrop() {
+      // Simulate a reader/socket failure without a protocol DISCONNECT packet. ConnectionManager
+      // must learn about it from the session state alone.
       openFlag.set(false)
-      _incoming.send(
-        encryptWithAad(
-          MessageType.DISCONNECT,
-          Phm1Json.encodeEnvelope("disconnect", DisconnectNoticeMsg("simulated drop")),
-        )
-      )
+      _sessionState.value = TransportSessionState.Closed("simulated drop", expected = false)
     }
 
     override suspend fun close() {
       openFlag.set(false)
+      _sessionState.value = TransportSessionState.Closed("closed", expected = true)
     }
   }
 

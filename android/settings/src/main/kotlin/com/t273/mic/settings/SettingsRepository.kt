@@ -27,6 +27,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
+enum class AppThemeMode {
+  SYSTEM,
+  LIGHT,
+  DARK,
+}
+
 data class PhoneMicSettings(
   val deviceId: String = UUID.randomUUID().toString(),
   val audioConfig: AudioConfig = AudioConfig(),
@@ -39,6 +45,7 @@ data class PhoneMicSettings(
   val preferUdpAudioOverWifi: Boolean = true,
   val bluetoothEnabled: Boolean = true,
   val selectedReceiverId: String? = null,
+  val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
 )
 
 interface SettingsRepository {
@@ -102,6 +109,7 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
       prefs[KEY_LOCAL_ONLY] = updated.localNetworkOnly
       prefs[KEY_PREFER_UDP] = updated.preferUdpAudioOverWifi
       prefs[KEY_BT_ENABLED] = updated.bluetoothEnabled
+      prefs[KEY_THEME_MODE] = updated.themeMode.name
       if (updated.selectedReceiverId != null) {
         prefs[KEY_SELECTED_RECEIVER] = updated.selectedReceiverId
       } else {
@@ -172,6 +180,9 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
       preferUdpAudioOverWifi = prefs[KEY_PREFER_UDP] ?: true,
       bluetoothEnabled = prefs[KEY_BT_ENABLED] ?: true,
       selectedReceiverId = prefs[KEY_SELECTED_RECEIVER],
+      themeMode =
+        prefs[KEY_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
+          ?: AppThemeMode.SYSTEM,
     )
   }
 
@@ -196,6 +207,7 @@ class DataStoreSettingsRepository(context: Context) : SettingsRepository {
     val KEY_PREFER_UDP = booleanPreferencesKey("prefer_udp")
     val KEY_BT_ENABLED = booleanPreferencesKey("bt_enabled")
     val KEY_SELECTED_RECEIVER = stringPreferencesKey("selected_receiver")
+    val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
   }
 }
 

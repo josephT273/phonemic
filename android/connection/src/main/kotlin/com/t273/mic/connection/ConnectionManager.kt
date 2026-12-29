@@ -38,14 +38,18 @@ import com.t273.mic.settings.PhoneMicSettings
 import com.t273.mic.settings.SettingsRepository
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
+import com.t273.mic.transport.TransportSessionState
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +57,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 
 class ConnectionManager(
@@ -75,18 +81,30 @@ class ConnectionManager(
   private val _discoveredEndpoints = MutableStateFlow<List<ReceiverEndpoint>>(emptyList())
   val discoveredEndpoints: StateFlow<List<ReceiverEndpoint>> = _discoveredEndpoints.asStateFlow()
 
-  private var activeSession: TransportSession? = null
-  private var activeCipher: SessionCrypto.SessionCipher? = null
-  private var encryptionActive = false
-  private var pendingPairingContext: PendingPairing? = null
+  private val connectionMutex = Mutex()
+
+  /** Every accepted connection attempt owns a new generation. Stale work must never win. */
+  private val generation = AtomicLong(0L)
+
+  @Volatile private var activeSession: TransportSession? = null
+  @Volatile private var activeCipher: SessionCrypto.SessionCipher? = null
+  @Volatile private var encryptionActive = false
+  @Volatile private var pendingPairingContext: PendingPairing? = null
 
   private var sessionJob: Job? = null
   private var streamPumpJob: Job? = null
   private var heartbeatJob: Job? = null
   private var reconnectJob: Job? = null
+  private var sessionObserverJob: Job? = null
 
   @Volatile private var userDisconnected = false
   @Volatile private var lastTargetEndpoint: ReceiverEndpoint? = null
+
+  /** Attempt counter persists through reconnect cycles until a session is authenticated. */
+  @Volatile private var retryAttempt = 0
+
+  /** Guards against two failures from the same session starting two recovery chains. */
+  @Volatile private var lastDropGeneration = -1L
 
   private val plainSeq = AtomicLong(0L)
   private val encryptedTxSeq = AtomicLong(0L)
@@ -96,7 +114,11 @@ class ConnectionManager(
   private var framesSentCount = 0L
   private var framesDroppedCount = 0L
 
+  @Volatile private var connectedAtMs = 0L
+  @Volatile private var lastHeartbeatAckMs = 0L
+
   private data class PendingPairing(
+    val generation: Long,
     val pairingCompleteSignal: CompletableDeferred<Boolean>,
   )
 
@@ -214,9 +236,10 @@ class ConnectionManager(
 
   suspend fun connect(endpoint: ReceiverEndpoint): Boolean {
     userDisconnected = false
+    retryAttempt = 0
     reconnectJob?.cancel()
     lastTargetEndpoint = endpoint
-    return establishSession(endpoint, attempt = 1)
+    return establishSession(endpoint)
   }
 
   private fun transportWireName(type: TransportType): String =
@@ -226,35 +249,67 @@ class ConnectionManager(
       TransportType.BLUETOOTH -> "bluetooth"
     }
 
-  private suspend fun establishSession(endpoint: ReceiverEndpoint, attempt: Int): Boolean {
-    closeActiveSessionOnly()
-    plainSeq.set(0L)
-    encryptedTxSeq.set(0L)
-    encryptionActive = false
+  private fun isCurrent(gen: Long): Boolean = generation.get() == gen
 
-    val transport = transports.firstOrNull { it.type == endpoint.transportType }
-    if (transport == null) {
-      _connectionState.value =
-        ConnectionState.Error("Transport ${endpoint.transportType.displayName} unavailable", false)
-      return false
-    }
+  private fun ensureCurrent(gen: Long) {
+    if (!isCurrent(gen)) throw StaleConnectionException()
+  }
 
-    _connectionState.value = ConnectionState.Connecting(endpoint, endpoint.transportType)
+  /**
+   * Starts a new session generation. Closes the previous session and cancels its media jobs so a
+   * late handshake can never overwrite the newest connection.
+   */
+  private suspend fun beginSession(endpoint: ReceiverEndpoint): Long {
+    val gen =
+      connectionMutex.withLock {
+        val next = generation.incrementAndGet()
+        pendingPairingContext?.pairingCompleteSignal?.complete(false)
+        pendingPairingContext = null
+        closeSessionAndJobs()
+        plainSeq.set(0L)
+        encryptedTxSeq.set(0L)
+        _connectionState.value = ConnectionState.Connecting(endpoint, endpoint.transportType)
+        next
+      }
     diagnostics.info(
       "Connection",
       "Connecting to ${endpoint.name} via ${endpoint.transportType.shortLabel}",
     )
+    return gen
+  }
+
+  private suspend fun establishSession(endpoint: ReceiverEndpoint): Boolean {
+    val myGeneration = beginSession(endpoint)
+
+    val transport = transports.firstOrNull { it.type == endpoint.transportType }
+    if (transport == null) {
+      if (isCurrent(myGeneration)) {
+        _connectionState.value =
+          ConnectionState.Error("Transport ${endpoint.transportType.displayName} unavailable", false)
+      }
+      return false
+    }
 
     val session =
       try {
         transport.connect(endpoint)
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
         diagnostics.error("Connection", "Transport connect failed", e.message)
-        handleConnectionDrop(endpoint, e.message ?: "Transport failed", attempt)
+        if (isCurrent(myGeneration)) {
+          handleConnectionDrop(endpoint, e.message ?: "Transport failed")
+        }
         return false
       }
 
+    if (!isCurrent(myGeneration)) {
+      runCatching { session.close() }
+      return false
+    }
+
     activeSession = session
+    observeSessionLifecycle(session, myGeneration, endpoint)
     _connectionState.value = ConnectionState.Handshaking(endpoint, endpoint.transportType)
 
     return try {
@@ -270,7 +325,7 @@ class ConnectionManager(
       val sessionAcceptDeferred = CompletableDeferred<SessionAcceptMsg>()
 
       sessionJob =
-        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
           session.incomingPackets.collect { packet ->
             when (packet.type) {
               MessageType.SERVER_HELLO ->
@@ -333,8 +388,8 @@ class ConnectionManager(
                     (cipher != null && runCatching { decryptPacket(cipher, packet) }.isSuccess)
                 if (verified) {
                   diagnostics.info("Connection", "Receiver closed session gracefully")
-                  if (!userDisconnected) {
-                    handleConnectionDrop(endpoint, "Receiver closed session", 1)
+                  if (!userDisconnected && isCurrent(myGeneration)) {
+                    handleConnectionDrop(endpoint, "Receiver closed session")
                   }
                 } else {
                   diagnostics.warn("Security", "Rejected unauthenticated DISCONNECT packet")
@@ -365,6 +420,7 @@ class ConnectionManager(
       )
 
       val serverHello = withTimeout(HANDSHAKE_TIMEOUT_MS) { serverHelloDeferred.await() }
+      ensureCurrent(myGeneration)
       val serverNonce = SessionCrypto.hexToBytes(serverHello.serverNonceHex)
       val keys =
         eph.complete(
@@ -402,8 +458,9 @@ class ConnectionManager(
         )
 
         val challenge = withTimeout(HANDSHAKE_TIMEOUT_MS) { pairChallengeDeferred.await() }
+        ensureCurrent(myGeneration)
         val pairingSignal = CompletableDeferred<Boolean>()
-        pendingPairingContext = PendingPairing(pairingCompleteSignal = pairingSignal)
+        pendingPairingContext = PendingPairing(myGeneration, pairingSignal)
         val receiverFp = SessionCrypto.keyFingerprint(serverHello.identityPubkeyHex)
         _connectionState.value =
           ConnectionState.PairingRequired(
@@ -417,7 +474,22 @@ class ConnectionManager(
           "Pairing confirmation required for ${serverHello.receiverName}",
         )
 
-        val approved = pairingSignal.await()
+        val approved =
+          try {
+            withTimeout(PAIRING_TIMEOUT_MS) { pairingSignal.await() }
+          } catch (_: TimeoutCancellationException) {
+            pendingPairingContext = null
+            disconnect()
+            _connectionState.value =
+              ConnectionState.Error(
+                "Pairing timed out. Start the connection again and match the code shown on your computer.",
+                recoverable = true,
+                receiver = endpoint,
+              )
+            return false
+          }
+        ensureCurrent(myGeneration)
+        pendingPairingContext = null
         if (!approved) {
           disconnect()
           return false
@@ -463,6 +535,7 @@ class ConnectionManager(
       }
 
       val authChal = withTimeout(HANDSHAKE_TIMEOUT_MS) { authChallengeDeferred.await() }
+      ensureCurrent(myGeneration)
       val authMsg = "${authChal.challengeNonceHex}:${serverHello.serverNonceHex}"
       val authResp =
         AuthResponseMsg(
@@ -479,7 +552,7 @@ class ConnectionManager(
         )
       )
 
-      // All frames after AuthResponse are ChaCha20-Poly1305 AEAD encrypted with 30B PHM1 header AAD
+      // All frames after AuthResponse are ChaCha20-Poly1305 AEAD encrypted with a PHM1 header AAD
       encryptionActive = true
       val negotiate =
         SessionNegotiateMsg(
@@ -508,6 +581,8 @@ class ConnectionManager(
       )
 
       val accept = withTimeout(HANDSHAKE_TIMEOUT_MS) { sessionAcceptDeferred.await() }
+      ensureCurrent(myGeneration)
+
       tokenStore.updateLastConnected(serverHello.receiverId, System.currentTimeMillis())
       settingsRepository.setSelectedReceiverId(serverHello.receiverId)
       pendingPairingContext = null
@@ -519,23 +594,57 @@ class ConnectionManager(
           isTrusted = true,
         )
       lastTargetEndpoint = connectedEndpoint
-      onSessionAuthenticated(session, connectedEndpoint, accept, cipher)
+      retryAttempt = 0
+      onSessionAuthenticated(session, connectedEndpoint, accept, cipher, myGeneration)
       true
+    } catch (_: StaleConnectionException) {
+      diagnostics.info("Connection", "Discarded a stale connection attempt")
+      false
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
       pendingPairingContext = null
       diagnostics.error("Connection", "PHM1 handshake failed", e.message)
-      handleConnectionDrop(endpoint, e.message ?: "Handshake error", attempt)
+      if (isCurrent(myGeneration)) {
+        handleConnectionDrop(endpoint, e.message ?: "Handshake error")
+      }
       false
     }
   }
 
   fun confirmPairing() {
-    pendingPairingContext?.pairingCompleteSignal?.complete(true)
+    val pending = pendingPairingContext ?: return
+    if (pending.generation != generation.get()) return
+    pending.pairingCompleteSignal.complete(true)
   }
 
   fun cancelPairing() {
-    pendingPairingContext?.pairingCompleteSignal?.complete(false)
-    scope.launch { disconnect() }
+    val pending = pendingPairingContext ?: return
+    if (pending.generation != generation.get()) return
+    pending.pairingCompleteSignal.complete(false)
+    scope.launch {
+      if (generation.get() == pending.generation) disconnect()
+    }
+  }
+
+  private fun observeSessionLifecycle(
+    session: TransportSession,
+    sessionGeneration: Long,
+    endpoint: ReceiverEndpoint,
+  ) {
+    sessionObserverJob?.cancel()
+    sessionObserverJob =
+      scope.launch {
+        session.sessionState.collect { state ->
+          if (state is TransportSessionState.Closed &&
+            !state.expected &&
+            isCurrent(sessionGeneration) &&
+            activeSession === session
+          ) {
+            handleConnectionDrop(endpoint, state.reason ?: "Transport connection lost")
+          }
+        }
+      }
   }
 
   private fun onSessionAuthenticated(
@@ -543,12 +652,16 @@ class ConnectionManager(
     endpoint: ReceiverEndpoint,
     accept: SessionAcceptMsg,
     cipher: SessionCrypto.SessionCipher,
+    sessionGeneration: Long,
   ) {
+    if (!isCurrent(sessionGeneration)) return
     framesSentCount = 0L
     framesDroppedCount = 0L
     bitrateWindowBytes = 0L
     bitrateWindowStartMs = System.currentTimeMillis()
     previousRttMs = null
+    connectedAtMs = System.currentTimeMillis()
+    lastHeartbeatAckMs = connectedAtMs
 
     val negotiatedCodec =
       if (accept.negotiatedAudio.codec == "pcm16") AudioCodec.PCM_16 else AudioCodec.OPUS
@@ -617,7 +730,7 @@ class ConnectionManager(
             framesDroppedCount++
             diagnostics.warn("Stream", "Failed to send audio packet", e.message)
             if (!userDisconnected) {
-              handleConnectionDrop(endpoint, e.message ?: "Write error", 1)
+              handleConnectionDrop(endpoint, e.message ?: "Write error")
             }
             return@collect
           }
@@ -689,11 +802,20 @@ class ConnectionManager(
             session.sendControlPacket(packet)
           } catch (e: Exception) {
             if (!userDisconnected) {
-              handleConnectionDrop(endpoint, e.message ?: "Heartbeat failed", 1)
+              handleConnectionDrop(endpoint, e.message ?: "Heartbeat failed")
             }
             break
           }
-          delay(1_500L)
+          delay(HEARTBEAT_INTERVAL_MS)
+
+          val lastSeen = maxOf(connectedAtMs, lastHeartbeatAckMs)
+          if (System.currentTimeMillis() - lastSeen > HEARTBEAT_ACK_TIMEOUT_MS) {
+            diagnostics.warn("Connection", "Heartbeat acknowledgement timed out")
+            if (!userDisconnected) {
+              handleConnectionDrop(endpoint, "Heartbeat acknowledgement timed out")
+            }
+            break
+          }
         }
       }
   }
@@ -705,6 +827,7 @@ class ConnectionManager(
       val env = Phm1Json.decodeEnvelope(decrypted)
       val ack = Phm1Json.decodeBody<HeartbeatAckMsg>(env)
       val nowMicros = System.nanoTime() / 1_000L
+      lastHeartbeatAckMs = System.currentTimeMillis()
       val rttMs = ((nowMicros - ack.echoedSentAtUs).coerceAtLeast(0L)) / 1_000.0
       val prev = previousRttMs
       val jitterMs =
@@ -772,17 +895,43 @@ class ConnectionManager(
     }
   }
 
-  private fun handleConnectionDrop(endpoint: ReceiverEndpoint, reason: String, attempt: Int) {
+  @Synchronized
+  private fun claimDropForCurrentGeneration(): Boolean {
+    val gen = generation.get()
+    if (gen <= 0L || lastDropGeneration == gen) return false
+    lastDropGeneration = gen
+    return true
+  }
+
+  /**
+   * Single recovery entry point for reader, heartbeat, audio-pump and handshake failures.
+   * One session generation produces one reconnect chain.
+   */
+  private fun handleConnectionDrop(endpoint: ReceiverEndpoint, reason: String) {
+    if (userDisconnected) return
+    if (!claimDropForCurrentGeneration()) return
+    val dropGeneration = generation.get()
+    reconnectJob?.cancel()
+
     scope.launch {
-      closeActiveSessionOnly()
+      connectionMutex.withLock {
+        if (generation.get() == dropGeneration) {
+          closeSessionAndJobs()
+        }
+      }
+      if (userDisconnected || generation.get() != dropGeneration) return@launch
+
       val settings = settingsRepository.settings.value
-      if (userDisconnected || !settings.autoReconnect) {
-        _connectionState.value = ConnectionState.Error(reason, recoverable = true, receiver = endpoint)
+      if (!settings.autoReconnect) {
+        _connectionState.value =
+          ConnectionState.Error(reason, recoverable = true, receiver = endpoint)
         diagnostics.resetTelemetry()
         return@launch
       }
 
-      val backoffMs = minOf(10_000L, 1_000L shl (attempt - 1).coerceAtMost(4))
+      retryAttempt += 1
+      val attempt = retryAttempt
+      val backoffMs = minOf(MAX_RETRY_DELAY_MS, INITIAL_RETRY_DELAY_MS shl (attempt - 1).coerceAtMost(4))
       _connectionState.value =
         ConnectionState.Reconnecting(
           receiver = endpoint,
@@ -796,12 +945,11 @@ class ConnectionManager(
         "Disconnected ($reason). Retrying in ${backoffMs}ms (attempt $attempt)",
       )
 
-      reconnectJob?.cancel()
       reconnectJob =
         scope.launch {
           delay(backoffMs)
-          if (!userDisconnected) {
-            establishSession(endpoint, attempt + 1)
+          if (!userDisconnected && generation.get() == dropGeneration) {
+            establishSession(endpoint)
           }
         }
     }
@@ -809,30 +957,32 @@ class ConnectionManager(
 
   suspend fun disconnect() {
     userDisconnected = true
+    generation.incrementAndGet()
     reconnectJob?.cancel()
+    reconnectJob = null
     pendingPairingContext?.pairingCompleteSignal?.complete(false)
     pendingPairingContext = null
-    activeSession?.let { session ->
-      if (session.isOpen) {
-        runCatching {
-          val cipher = activeCipher
-          if (cipher != null && encryptionActive) {
-            session.sendControlPacket(
-              encryptPacket(
-                cipher = cipher,
-                type = MessageType.DISCONNECT,
-                baseFlags = PhoneMicProtocol.FLAG_CONTROL,
-                sequence = encryptedTxSeq.incrementAndGet(),
-                timestampUs = System.nanoTime() / 1_000L,
-                plaintext =
-                  Phm1Json.encodeEnvelope("disconnect", DisconnectNoticeMsg("user disconnected")),
-              )
+
+    val session = activeSession
+    if (session != null && session.isOpen) {
+      runCatching {
+        val cipher = activeCipher
+        if (cipher != null && encryptionActive) {
+          session.sendControlPacket(
+            encryptPacket(
+              cipher = cipher,
+              type = MessageType.DISCONNECT,
+              baseFlags = PhoneMicProtocol.FLAG_CONTROL,
+              sequence = encryptedTxSeq.incrementAndGet(),
+              timestampUs = System.nanoTime() / 1_000L,
+              plaintext =
+                Phm1Json.encodeEnvelope("disconnect", DisconnectNoticeMsg("user disconnected")),
             )
-          }
+          )
         }
       }
     }
-    closeActiveSessionOnly()
+    connectionMutex.withLock { closeSessionAndJobs() }
     _connectionState.value = ConnectionState.Disconnected
     diagnostics.resetTelemetry()
     diagnostics.info("Connection", "Disconnected by user")
@@ -876,21 +1026,35 @@ class ConnectionManager(
     return cipher.decrypt(packet.sequence, packet.payload, packet.encodeHeader())
   }
 
-  private suspend fun closeActiveSessionOnly() {
+  /** Stops media jobs and closes the active transport session. Must be called under connectionMutex. */
+  private suspend fun closeSessionAndJobs() {
     streamPumpJob?.cancel()
     streamPumpJob = null
     heartbeatJob?.cancel()
     heartbeatJob = null
     sessionJob?.cancel()
     sessionJob = null
+    sessionObserverJob?.cancel()
+    sessionObserverJob = null
     activeCipher = null
     encryptionActive = false
-    runCatching { activeSession?.close() }
+    val session = activeSession
     activeSession = null
+    if (session != null) {
+      runCatching { session.close() }
+        .onFailure { diagnostics.warn("Connection", "Session close reported an error", it.message) }
+    }
   }
+
+  private class StaleConnectionException : Exception("Connection attempt superseded")
 
   companion object {
     const val HANDSHAKE_TIMEOUT_MS = 10_000L
+    const val PAIRING_TIMEOUT_MS = 60_000L
+    const val HEARTBEAT_INTERVAL_MS = 1_500L
+    const val HEARTBEAT_ACK_TIMEOUT_MS = 6_500L
+    const val INITIAL_RETRY_DELAY_MS = 1_000L
+    const val MAX_RETRY_DELAY_MS = 15_000L
     private const val POLY1305_TAG_BYTES = 16
   }
 }

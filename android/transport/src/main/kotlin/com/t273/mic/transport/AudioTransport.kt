@@ -7,6 +7,19 @@ import com.t273.mic.protocol.ProtocolPacket
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
+/** Observable lifecycle of one transport session. */
+sealed interface TransportSessionState {
+  data object Connected : TransportSessionState
+
+  /**
+   * The session is no longer usable.
+   *
+   * @param reason human-readable cause
+   * @param expected true when close() was called by the app, false for EOF/socket/RFCOMM/USB loss
+   */
+  data class Closed(val reason: String?, val expected: Boolean) : TransportSessionState
+}
+
 /**
  * Abstract bidirectional packet session over any physical transport (USB, Wi-Fi, Bluetooth, or test loopback).
  */
@@ -15,6 +28,7 @@ interface TransportSession {
   val endpoint: ReceiverEndpoint
   val isOpen: Boolean
   val incomingPackets: Flow<ProtocolPacket>
+  val sessionState: StateFlow<TransportSessionState>
 
   suspend fun sendControlPacket(packet: ProtocolPacket)
 

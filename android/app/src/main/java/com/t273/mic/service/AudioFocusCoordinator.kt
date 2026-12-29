@@ -19,7 +19,11 @@ class AudioFocusCoordinator(
   private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
   private var focusRequest: AudioFocusRequest? = null
 
+  @Volatile private var holdingFocus = false
+
   fun requestFocus(onFocusEvent: (FocusEvent) -> Unit): Boolean {
+    if (holdingFocus) return true
+
     val attrs =
       AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -43,6 +47,7 @@ class AudioFocusCoordinator(
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
               diagnostics.warn("AudioFocus", "Permanent audio focus loss")
+              holdingFocus = false
               onFocusEvent(FocusEvent.PERMANENTLY_LOST)
             }
           }
@@ -52,16 +57,24 @@ class AudioFocusCoordinator(
     focusRequest = req
     val result = audioManager.requestAudioFocus(req)
     val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-    if (!granted) {
+    if (granted) {
+      holdingFocus = true
+    } else {
+      focusRequest = null
       diagnostics.warn("AudioFocus", "Audio focus request denied (code $result)")
     }
     return granted
   }
 
   fun abandonFocus() {
+    if (!holdingFocus) {
+      focusRequest = null
+      return
+    }
     focusRequest?.let { req ->
       runCatching { audioManager.abandonAudioFocusRequest(req) }
     }
     focusRequest = null
+    holdingFocus = false
   }
 }

@@ -19,6 +19,7 @@ import com.t273.mic.protocol.PhoneMicProtocol
 import com.t273.mic.protocol.ProtocolPacket
 import com.t273.mic.transport.AudioTransport
 import com.t273.mic.transport.TransportSession
+import com.t273.mic.transport.TransportSessionState
 import java.util.UUID
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -432,8 +433,10 @@ private class WifiTransportSession(
 
   override val transportType: TransportType = TransportType.WIFI
   private val openFlag = AtomicBoolean(true)
+  private val closeRequested = AtomicBoolean(false)
+  private val resourcesReleased = AtomicBoolean(false)
   override val isOpen: Boolean
-    get() = openFlag.get() && !socket.isClosed
+    get() = openFlag.get() && !socket.isClosed && !socket.isInputShutdown
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val writeMutex = Mutex()
@@ -441,6 +444,9 @@ private class WifiTransportSession(
   private val output = BufferedOutputStream(socket.getOutputStream(), 16_384)
 
   @Volatile private var udpAudioPort: Int = 0
+
+  private val _sessionState = MutableStateFlow<TransportSessionState>(TransportSessionState.Connected)
+  override val sessionState: StateFlow<TransportSessionState> = _sessionState.asStateFlow()
 
   private val _incomingPackets =
     MutableSharedFlow<ProtocolPacket>(
@@ -458,11 +464,36 @@ private class WifiTransportSession(
           _incomingPackets.emit(packet)
         }
       } catch (e: Exception) {
-        if (openFlag.get()) {
-          diagnostics.warn("Wi-Fi", "Socket read loop terminated", e.message)
-          openFlag.set(false)
+        if (!closeRequested.get()) {
+          val reason = e.message ?: e::class.simpleName ?: "Wi-Fi socket read failed"
+          diagnostics.warn("Wi-Fi", "Socket read loop terminated", reason)
+          publishClosed(reason, expected = false)
+        }
+      } finally {
+        // A reader-loop failure must always release the socket resources, even when close()
+        // is never called by the owner.
+        if (!closeRequested.get()) {
+          releaseResources()
         }
       }
+    }
+  }
+
+  private fun publishClosed(reason: String?, expected: Boolean) {
+    openFlag.set(false)
+    val previous = _sessionState.value
+    if (previous is TransportSessionState.Closed && previous.expected) return
+    _sessionState.value = TransportSessionState.Closed(reason, expected)
+  }
+
+  private suspend fun releaseResources() {
+    if (!resourcesReleased.compareAndSet(false, true)) return
+    withContext(Dispatchers.IO) {
+      runCatching { input.close() }
+      runCatching { output.close() }
+      runCatching { socket.close() }
+      runCatching { udpSocket?.close() }
+      udpSocket = null
     }
   }
 
@@ -488,11 +519,8 @@ private class WifiTransportSession(
   }
 
   override suspend fun close() {
-    if (!openFlag.getAndSet(false)) return
-    withContext(Dispatchers.IO) {
-      runCatching { socket.close() }
-      runCatching { udpSocket?.close() }
-      udpSocket = null
-    }
+    closeRequested.set(true)
+    publishClosed("Session closed by the app", expected = true)
+    releaseResources()
   }
 }
