@@ -1,6 +1,7 @@
 package com.t273.mic.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -50,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -156,7 +160,27 @@ fun PhoneMicApp(
     bodyFontFamily = bodyFontFamily,
     monoFontFamily = monoFontFamily,
   ) {
+    ApplySystemBarAppearance(darkTheme = darkTheme)
     PhoneMicAppContent(state = uiState, viewModel = viewModel)
+  }
+}
+
+/**
+ * Keeps the status and navigation bar icons readable when the in-app theme differs from the
+ * system theme. Edge-to-edge makes both bars transparent, so the app background shows through.
+ */
+@Composable
+private fun ApplySystemBarAppearance(darkTheme: Boolean) {
+  val view = LocalView.current
+  if (view.isInEditMode) return
+  val window = (view.context as? Activity)?.window ?: return
+  SideEffect {
+    val controller = WindowCompat.getInsetsController(window, view)
+    controller.isAppearanceLightStatusBars = !darkTheme
+    // Light navigation bar icons need API 29; older versions keep a dark system scrim.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      controller.isAppearanceLightNavigationBars = !darkTheme
+    }
   }
 }
 
