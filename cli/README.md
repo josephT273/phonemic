@@ -66,6 +66,7 @@ Linux build needs `libxkbcommon` and OpenGL drivers at runtime. Windows and macO
 The daemon binds a loopback-only TCP control socket on an ephemeral port and records it in `runtime_state.json`.
 
 - Every request is `{"token": "...", "command": {...}}`. The random token is regenerated on each daemon start and written to `control.token` with owner-only permissions (0600 on Unix).
+- A receiver started by an older build has no token file. The client then sends the legacy bare command (no token), so the GUI can still show its status and stop it.
 - Requests are capped at 8 KiB; connect, write and read each have a 3 s timeout.
 - Replies are structured: `{ok, code, message, state}`. `code` is one of `ok`, `invalid_request`, `unauthorized`, `invalid_argument`.
 - Volume must be a finite number in `0.0..=2.0`; invalid values are rejected with `invalid_argument`.

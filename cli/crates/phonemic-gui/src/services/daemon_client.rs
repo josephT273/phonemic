@@ -146,7 +146,7 @@ async fn handle(
                 _ => match run_cli(paths, cli_extra_args, &["stop"]).await {
                     Ok(output) => events.emit(AppEvent::Action {
                         name: "Stop receiver",
-                        result: Ok(first_line(&output, "Receiver stopped")),
+                        result: Ok(first_line_or(&output, "Receiver stopped")),
                     }),
                     Err(err) => events.emit(AppEvent::Action {
                         name: "Stop receiver",
@@ -162,6 +162,21 @@ async fn handle(
             } else {
                 "Start receiver"
             };
+            // A receiver can run without answering this app (older build, or started
+            // with another config). Say so instead of failing later on the port.
+            if !restart_requested {
+                if let Some(state) = live_receiver(paths) {
+                    events.emit(AppEvent::Action {
+                        name,
+                        result: Err(format!(
+                            "receiver PID {} is already running; stop it first, then start it from here",
+                            state.pid
+                        )),
+                    });
+                    refresh(paths, events).await;
+                    return;
+                }
+            }
             if restart_requested {
                 let _ = with_timeout(send_daemon_command(paths, DaemonCommand::Stop)).await;
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -169,7 +184,7 @@ async fn handle(
             let result = run_cli(paths, cli_extra_args, &["start"]).await;
             events.emit(AppEvent::Action {
                 name,
-                result: result.map(|out| first_line(&out, "Receiver started")),
+                result: result.map(|out| first_line_or(&out, "Receiver started")),
             });
             refresh(paths, events).await;
         }
@@ -184,6 +199,9 @@ async fn handle(
 }
 
 async fn refresh(paths: &AppPaths, events: &EventSink) {
+    // Read the state file first: a live process that cannot answer the control
+    // socket must be reported, not hidden behind a "stopped" label.
+    let live = live_receiver(paths);
     let result = with_timeout(send_daemon_command(paths, DaemonCommand::Status)).await;
     match result {
         Ok(reply) if reply.ok => match reply.state {
@@ -192,10 +210,12 @@ async fn refresh(paths: &AppPaths, events: &EventSink) {
         },
         Ok(reply) => events.emit(AppEvent::Status(Err(reply.message))),
         Err(err) => {
-            if err.contains("not running")
-                || err.contains("control token unavailable")
-                || stale_runtime_state(paths)
-            {
+            if let Some(state) = live {
+                events.emit(AppEvent::Status(Err(format!(
+                    "a receiver is already running (PID {}) but it did not answer this app; stop it with the phonemic CLI, then start it from here",
+                    state.pid
+                ))));
+            } else if err.contains("not running") || err.contains("control token unavailable") {
                 events.emit(AppEvent::Status(Ok(None)));
             } else {
                 events.emit(AppEvent::Status(Err(err)));
@@ -204,13 +224,23 @@ async fn refresh(paths: &AppPaths, events: &EventSink) {
     }
 }
 
-/// True when the state file claims a running daemon whose process is already gone,
-/// so the UI reports "stopped" instead of a connectivity error.
-fn stale_runtime_state(paths: &AppPaths) -> bool {
-    match phonemic_core::read_runtime_state(paths) {
-        Some(state) if state.running => !process_alive(state.pid),
-        _ => false,
+/// A receiver process that the state file says is running and that is still alive.
+fn live_receiver(paths: &AppPaths) -> Option<phonemic_core::RuntimeState> {
+    phonemic_core::read_runtime_state(paths)
+        .filter(|state| state.running && process_alive(state.pid))
+}
+
+/// Also look at the default configuration: a receiver started from another
+/// config directory still holds the same ports.
+fn live_receiver_anywhere(paths: &AppPaths) -> Option<phonemic_core::RuntimeState> {
+    if let Some(state) = live_receiver(paths) {
+        return Some(state);
     }
+    let default_paths = AppPaths::discover().ok()?;
+    if default_paths.state_file == paths.state_file {
+        return None;
+    }
+    live_receiver(&default_paths)
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -270,6 +300,7 @@ async fn run_cli(
     let binary = cli_binary()?;
     let mut command = tokio::process::Command::new(binary);
     command.args(cli_extra_args).args(args);
+    let log_mark = log_length(paths);
     let output = tokio::time::timeout(PROCESS_TIMEOUT, command.output())
         .await
         .map_err(|_| "the phonemic CLI did not finish in time".to_string())?
@@ -279,19 +310,115 @@ async fn run_cli(
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {
         Ok(if stdout.is_empty() { stderr } else { stdout })
-    } else if stderr.is_empty() {
-        Err(format!(
-            "phonemic {} failed ({}); see {}",
-            args.join(" "),
-            output.status,
-            paths.log_file.display()
-        ))
     } else {
-        Err(stderr)
+        Err(failure_reason(
+            paths,
+            args,
+            &output.status,
+            &stderr,
+            log_mark,
+        ))
     }
 }
 
-fn first_line(output: &str, fallback: &str) -> String {
+/// Turn a failed CLI run into one short, actionable sentence.
+///
+/// The CLI only wraps the daemon: the real reason is the line the daemon appended
+/// to its log. Raw stderr (often a multi-line backtrace) never reaches the UI.
+fn failure_reason(
+    paths: &AppPaths,
+    args: &[&str],
+    status: &std::process::ExitStatus,
+    stderr: &str,
+    log_mark: u64,
+) -> String {
+    let mut reason = first_line(stderr).unwrap_or_default();
+
+    if reason.is_empty() || reason.contains("exited prematurely") || reason.contains("check logs") {
+        let appended = read_log_after(&paths.log_file, log_mark);
+        if let Some(detail) = log_error_line(&appended) {
+            reason = detail;
+        }
+    }
+
+    if reason.is_empty() {
+        return format!("phonemic {} failed ({status})", args.join(" "));
+    }
+
+    if reason.contains("Address already in use") {
+        if let Some(state) = live_receiver_anywhere(paths) {
+            return format!(
+                "another receiver (PID {}) already uses the configured port; stop it, then start again",
+                state.pid
+            );
+        }
+        return "another receiver already uses the configured port; stop it, or change the ports on the Connection page".to_string();
+    }
+    if reason.contains("daemon exited prematurely") {
+        return format!(
+            "the receiver daemon stopped during start-up; see the log at {}",
+            paths.log_file.display()
+        );
+    }
+    reason
+}
+
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("Stack backtrace")
+                && !line.starts_with("Caused by")
+                && !line.starts_with("note: run with")
+        })
+        .map(|line| {
+            line.trim_start_matches("Error: ")
+                .trim()
+                .trim_end_matches('.')
+                .to_string()
+        })
+}
+
+/// The last error line in a log chunk, without the `Error: ` prefix.
+fn log_error_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("Error:"))
+        .next_back()
+        .map(|line| {
+            line.trim_start_matches("Error: ")
+                .trim()
+                .trim_end_matches('.')
+                .to_string()
+        })
+}
+
+fn log_length(paths: &AppPaths) -> u64 {
+    std::fs::metadata(&paths.log_file)
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// Read only what this start/stop attempt appended, so an old error is not reported.
+fn read_log_after(path: &std::path::Path, mark: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let tail_start = length.saturating_sub(16 * 1024);
+    let start = mark.clamp(tail_start, length);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut chunk = String::new();
+    let _ = file.read_to_string(&mut chunk);
+    chunk
+}
+
+fn first_line_or(output: &str, fallback: &str) -> String {
     output
         .lines()
         .find(|line| !line.trim().is_empty())

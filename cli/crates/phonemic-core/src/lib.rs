@@ -1155,13 +1155,20 @@ pub async fn send_daemon_command(
     let st = read_runtime_state(paths)
         .filter(|s| s.running)
         .ok_or_else(|| CoreError::Control("phonemic daemon is not running".into()))?;
-    let token = read_control_token(paths)?;
-    let request = ControlRequest {
-        token,
-        command: cmd,
+
+    // Current daemons write a control token. Older daemons (before the token) do
+    // not, and expect the bare command. Fall back to that so a receiver started
+    // from a terminal with an older CLI can still be managed and stopped here.
+    let mut payload = if paths.control_token_file.exists() {
+        let token = read_control_token(paths)?;
+        let request = ControlRequest {
+            token,
+            command: cmd,
+        };
+        serde_json::to_string(&request).map_err(|e| CoreError::Control(e.to_string()))?
+    } else {
+        serde_json::to_string(&cmd).map_err(|e| CoreError::Control(e.to_string()))?
     };
-    let mut payload =
-        serde_json::to_string(&request).map_err(|e| CoreError::Control(e.to_string()))?;
     payload.push('\n');
 
     let mut stream = tokio::time::timeout(CONTROL_TIMEOUT, TcpStream::connect(&st.control_addr))
