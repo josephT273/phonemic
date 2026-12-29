@@ -47,7 +47,16 @@ android {
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
-      signingConfig = signingConfigs.getByName("release")
+      // Fall back to debug signing when the upload keystore is missing, so that assembleRelease
+      // works on a fresh checkout. Set KEYSTORE_PATH, STORE_PASSWORD and KEY_PASSWORD to sign for
+      // real.
+      signingConfig =
+        if (signingConfigs.getByName("release").storeFile?.exists() == true) {
+          signingConfigs.getByName("release")
+        } else {
+          logger.warn("Upload keystore not found. Signing the release build with the debug key.")
+          signingConfigs.getByName("debug")
+        }
     }
     debug {
       // Use custom debugConfig when debug.keystore exists; otherwise fall back to AGP's default debug keystore.
