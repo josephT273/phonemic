@@ -291,7 +291,8 @@ fn availability_card(app: &mut PhonemicApp, ui: &mut Ui, p: &crate::theme::Palet
 
 fn save_bar(app: &mut PhonemicApp, ui: &mut Ui, p: &crate::theme::Palette) {
     let invalid = app.config.validation_error();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if ui_kit::primary_button(ui, p, "Save settings").clicked() {
             if invalid.is_some() {
                 app.toast(Tone::Error, "Fix the highlighted values before saving.");

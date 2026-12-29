@@ -3,7 +3,7 @@
 use crate::app::{ConfirmAction, PendingAction, PhonemicApp};
 use crate::components as ui_kit;
 use crate::models::{format_ago, transport_label, Tone};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{RichText, Ui};
 use phonemic_security::PairedDevice;
 
 pub fn devices(app: &mut PhonemicApp, ui: &mut Ui) {
@@ -15,7 +15,7 @@ pub fn devices(app: &mut PhonemicApp, ui: &mut Ui) {
         "Android devices this receiver trusts. Pairing secrets never leave the trust store.",
     );
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui_kit::ghost_button(ui, &p, "Refresh list").clicked() {
             app.refresh_devices();
         }
@@ -89,33 +89,31 @@ fn device_card(
     connected: bool,
 ) {
     ui_kit::card(p, ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui_kit::danger_button(ui, p, "Remove").clicked() {
+                app.request_confirm(ConfirmAction {
+                    title: "Remove trusted device?",
+                    body: format!(
+                        "{} must pair again before it can stream to this receiver.",
+                        device.device_name
+                    ),
+                    confirm_label: "Remove device",
+                    destructive: true,
+                    action: PendingAction::ForgetDevice(
+                        device.device_id,
+                        device.device_name.clone(),
+                    ),
+                });
+            }
+            if connected {
+                ui_kit::badge(ui, p, "Connected", p.ok);
+            }
             ui.label(
                 RichText::new(&device.device_name)
                     .size(15.0)
                     .strong()
                     .color(p.text),
             );
-            if connected {
-                ui_kit::badge(ui, p, "Connected", p.ok);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui_kit::danger_button(ui, p, "Remove").clicked() {
-                    app.request_confirm(ConfirmAction {
-                        title: "Remove trusted device?",
-                        body: format!(
-                            "{} must pair again before it can stream to this receiver.",
-                            device.device_name
-                        ),
-                        confirm_label: "Remove device",
-                        destructive: true,
-                        action: PendingAction::ForgetDevice(
-                            device.device_id,
-                            device.device_name.clone(),
-                        ),
-                    });
-                }
-            });
         });
         ui.add_space(6.0);
         ui_kit::kv(ui, p, "Device ID", &device.device_id.to_string());

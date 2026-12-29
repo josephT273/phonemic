@@ -117,6 +117,7 @@ pub fn audio(app: &mut PhonemicApp, ui: &mut Ui) {
                     .color(p.text_faint),
                 );
                 ui.add_space(4.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 110.0).clamp(90.0, 220.0);
                 ui.add(
                     egui::Slider::new(&mut draft.audio.target_jitter_ms, 10..=120)
                         .text("Target")
@@ -200,7 +201,8 @@ pub fn audio(app: &mut PhonemicApp, ui: &mut Ui) {
 fn save_bar(app: &mut PhonemicApp, ui: &mut Ui, p: &crate::theme::Palette) {
     let dirty = app.config.is_dirty();
     let invalid = app.config.validation_error().is_some();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         let save = ui_kit::primary_button(ui, p, "Save settings");
         if save.clicked() {
             if invalid {

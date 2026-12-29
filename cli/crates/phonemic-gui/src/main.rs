@@ -32,8 +32,10 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([960.0, 620.0])
+            .with_inner_size([1180.0, 720.0])
+            // Keep the window usable on small laptop screens; the layout switches
+            // to a compact navigation strip below 880 points wide.
+            .with_min_inner_size([420.0, 400.0])
             .with_title("Phonemic Desktop")
             .with_icon(app_icon()),
         ..Default::default()

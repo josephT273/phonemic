@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavPage {
     Overview,
     Audio,
@@ -79,6 +79,8 @@ pub struct StatusSnapshot {
     pub state: Option<RuntimeState>,
     pub checked_at: Option<Instant>,
     pub last_error: Option<String>,
+    /// PID of another receiver that blocks this one, when the app can name it.
+    pub other_pid: Option<u32>,
 }
 
 impl Default for StatusSnapshot {
@@ -88,6 +90,7 @@ impl Default for StatusSnapshot {
             state: None,
             checked_at: None,
             last_error: None,
+            other_pid: None,
         }
     }
 }
@@ -216,6 +219,16 @@ pub fn format_db(value: f32) -> String {
     } else {
         format!("{value:.1} dBFS")
     }
+}
+
+/// Pull `PID 1234` out of a status message so the UI can offer to stop it.
+pub fn extract_pid(message: &str) -> Option<u32> {
+    let start = message.find("PID ")? + 4;
+    let digits: String = message[start..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
 }
 
 pub fn format_ago(then: Option<DateTime<Utc>>) -> String {

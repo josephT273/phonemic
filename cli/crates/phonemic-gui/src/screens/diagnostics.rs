@@ -233,18 +233,16 @@ pub fn diagnostics(app: &mut PhonemicApp, ui: &mut Ui) {
 
 fn logs_card(app: &mut PhonemicApp, ui: &mut Ui, p: &crate::theme::Palette) {
     ui_kit::card(p, ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui_kit::section_label(ui, p, "Recent logs");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui_kit::ghost_button(ui, p, "Reload").clicked() {
-                    app.load_logs();
-                }
-                ui.label(
-                    RichText::new(format!("{} lines", app.logs.len()))
-                        .size(11.0)
-                        .color(p.text_faint),
-                );
-            });
+            if ui_kit::ghost_button(ui, p, "Reload").clicked() {
+                app.load_logs();
+            }
+            ui.label(
+                RichText::new(format!("{} lines", app.logs.len()))
+                    .size(11.0)
+                    .color(p.text_faint),
+            );
         });
         ui.add_space(6.0);
         if !app.logs_loaded {

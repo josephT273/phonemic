@@ -2,7 +2,7 @@
 
 use crate::components as ui_kit;
 use crate::models::{
-    format_duration, DaemonHealth, LevelHistory, NavPage, StatusSnapshot, Toast, Tone,
+    extract_pid, format_duration, DaemonHealth, LevelHistory, NavPage, StatusSnapshot, Toast, Tone,
 };
 use crate::screens;
 use crate::services::config_service::ConfigService;
@@ -53,6 +53,8 @@ pub enum PendingAction {
     ResetConfig,
     ForgetDevice(Uuid, String),
     StopReceiver,
+    /// Stop a receiver process that this app cannot reach over the control socket.
+    StopOtherReceiver(u32),
 }
 
 pub struct ConfirmAction {
@@ -262,6 +264,7 @@ impl PhonemicApp {
                     let online_again = self.status.health != DaemonHealth::Online;
                     self.status.health = DaemonHealth::Online;
                     self.status.last_error = None;
+                    self.status.other_pid = None;
                     self.status.checked_at = Some(Instant::now());
                     if let Some(metrics) = &state.audio_metrics {
                         let marker = (metrics.packets_decoded, metrics.underruns);
@@ -278,10 +281,15 @@ impl PhonemicApp {
                 AppEvent::Status(Ok(None)) => {
                     self.status.health = DaemonHealth::Offline;
                     self.status.state = None;
+                    self.status.last_error = None;
+                    // Keep a blocking PID until it is gone, so the stop button stays.
+                    self.status.other_pid =
+                        self.status.other_pid.filter(|pid| process_exists(*pid));
                     self.status.checked_at = Some(Instant::now());
                     self.busy = None;
                 }
                 AppEvent::Status(Err(err)) => {
+                    self.status.other_pid = extract_pid(&err);
                     self.status.health = DaemonHealth::Error(err.clone());
                     self.status.last_error = Some(err);
                     self.status.checked_at = Some(Instant::now());
@@ -290,8 +298,19 @@ impl PhonemicApp {
                 AppEvent::Action { name, result } => {
                     self.busy = None;
                     match result {
-                        Ok(message) => self.toast(Tone::Success, format!("{name}: {message}")),
+                        Ok(message) => {
+                            if name == "Stop receiver" {
+                                self.status.other_pid = None;
+                                self.status.last_error = None;
+                            }
+                            self.toast(Tone::Success, format!("{name}: {message}"));
+                        }
                         Err(message) => {
+                            if let Some(pid) = extract_pid(&message) {
+                                self.status.other_pid = Some(pid);
+                                self.status.health = DaemonHealth::Error(message.clone());
+                                self.status.last_error = Some(message.clone());
+                            }
                             self.toast(Tone::Error, format!("{name} failed: {message}"))
                         }
                     }
@@ -384,37 +403,89 @@ impl PhonemicApp {
                     .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(rect.center(), 13.0, p.accent_soft);
-                    ui.painter()
-                        .circle_stroke(rect.center(), 8.5, Stroke::new(1.6_f32, p.accent));
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(rect.center().x, rect.center().y - 5.0),
-                            egui::pos2(rect.center().x, rect.center().y + 5.0),
-                        ],
-                        Stroke::new(1.6_f32, p.accent),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Phonemic").size(15.0).strong().color(p.text));
-                        ui.label(RichText::new("Desktop").size(11.0).color(p.text_faint));
+                // The navigation scrolls on short windows; the status card stays at
+                // the bottom when there is room for it.
+                let footer_height = 96.0;
+                let nav_height = (ui.available_height() - footer_height).max(110.0);
+                egui::ScrollArea::vertical()
+                    .max_height(nav_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(rect.center(), 13.0, p.accent_soft);
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                8.5,
+                                Stroke::new(1.6_f32, p.accent),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(rect.center().x, rect.center().y - 5.0),
+                                    egui::pos2(rect.center().x, rect.center().y + 5.0),
+                                ],
+                                Stroke::new(1.6_f32, p.accent),
+                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Phonemic").size(15.0).strong().color(p.text),
+                                );
+                                ui.label(RichText::new("Desktop").size(11.0).color(p.text_faint));
+                            });
+                        });
+                        ui.add_space(18.0);
+                        ui_kit::section_label(ui, &p, "Workspace");
+                        ui.add_space(4.0);
+                        for page in NavPage::ALL {
+                            if nav_item(ui, &p, page, self.page == page).clicked() {
+                                self.set_page(page);
+                            }
+                            ui.add_space(2.0);
+                        }
+                        ui.add_space(8.0);
                     });
-                });
-                ui.add_space(18.0);
-                ui_kit::section_label(ui, &p, "Workspace");
-                ui.add_space(4.0);
-                for page in NavPage::ALL {
-                    if nav_item(ui, &p, page, self.page == page).clicked() {
-                        self.set_page(page);
-                    }
-                    ui.add_space(2.0);
-                }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(6.0);
                     self.sidebar_status(ui, &p);
+                });
+            });
+    }
+
+    /// Compact navigation for narrow windows: the sidebar would take too much room.
+    fn nav_strip(&mut self, ctx: &egui::Context) {
+        let p = self.palette.clone();
+        egui::TopBottomPanel::top("phonemic-navstrip")
+            .frame(
+                egui::Frame::default()
+                    .fill(p.panel)
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    for page in NavPage::ALL {
+                        let selected = self.page == page;
+                        let text = RichText::new(page.title()).size(12.5).color(if selected {
+                            p.on_accent
+                        } else {
+                            p.text_muted
+                        });
+                        let button = egui::Button::new(text)
+                            .fill(if selected {
+                                p.accent
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .corner_radius(7)
+                            .min_size(Vec2::new(0.0, 26.0));
+                        if ui.add(button).clicked() {
+                            self.set_page(page);
+                        }
+                    }
                 });
             });
     }
@@ -455,21 +526,6 @@ impl PhonemicApp {
                             .color(p.text_faint),
                     );
                 }
-                ui.add_space(8.0);
-                if self.status.health.is_online() {
-                    if ui_kit::ghost_button(ui, p, "Stop receiver").clicked() {
-                        self.request_confirm(ConfirmAction {
-                            title: "Stop receiver?",
-                            body: "The virtual microphone and the active stream stop. Paired devices are kept."
-                                .into(),
-                            confirm_label: "Stop receiver",
-                            destructive: true,
-                            action: PendingAction::StopReceiver,
-                        });
-                    }
-                } else if ui_kit::primary_button(ui, p, "Start receiver").clicked() {
-                    self.start_receiver();
-                }
             });
     }
 
@@ -482,41 +538,60 @@ impl PhonemicApp {
                     .inner_margin(Margin::symmetric(20, 14)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                if ui.available_width() >= 620.0 {
+                    ui.horizontal(|ui| {
+                        self.header_title(ui, &p);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.header_actions(ui, &p);
+                        });
+                    });
+                } else {
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(self.page.title())
-                                .size(19.0)
-                                .strong()
-                                .color(p.text),
-                        );
-                        ui.label(
-                            RichText::new(self.page.subtitle())
-                                .size(12.0)
-                                .color(p.text_muted),
-                        );
+                        self.header_title(ui, &p);
+                        ui.add_space(4.0);
+                        self.header_actions(ui, &p);
                     });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let theme_label = if self.dark() {
-                            "Light theme"
-                        } else {
-                            "Dark theme"
-                        };
-                        if ui_kit::ghost_button(ui, &p, theme_label).clicked() {
-                            self.toggle_theme();
-                        }
-                        if ui_kit::ghost_button(ui, &p, "Refresh").clicked() {
-                            self.refresh_daemon();
-                            self.refresh_devices();
-                        }
-                        if let Some(busy) = &self.busy {
-                            ui.add(egui::Spinner::new().size(16.0));
-                            ui.label(RichText::new(busy).size(12.0).color(p.text_muted));
-                        }
-                    });
-                });
+                }
             });
+    }
+
+    fn header_title(&self, ui: &mut egui::Ui, p: &Palette) {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(self.page.title())
+                    .size(19.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.label(
+                RichText::new(self.page.subtitle())
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        });
+    }
+
+    /// Header buttons wrap instead of running off the right edge.
+    fn header_actions(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui_kit::ghost_button(ui, p, "Refresh").clicked() {
+                self.refresh_daemon();
+                self.refresh_devices();
+            }
+            let theme_label = if self.dark() {
+                "Light theme"
+            } else {
+                "Dark theme"
+            };
+            if ui_kit::ghost_button(ui, p, theme_label).clicked() {
+                self.toggle_theme();
+            }
+            if let Some(busy) = &self.busy {
+                ui.add(egui::Spinner::new().size(16.0));
+                ui.label(RichText::new(busy).size(12.0).color(p.text_muted));
+            }
+        });
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -526,10 +601,11 @@ impl PhonemicApp {
         }
         let p = self.palette.clone();
         egui::Area::new(egui::Id::new("phonemic-toasts"))
-            .anchor(Align2::RIGHT_TOP, [-18.0, 74.0])
+            .anchor(Align2::RIGHT_TOP, [-12.0, 66.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.set_max_width(380.0);
+                let max_width = (ctx.screen_rect().width() - 36.0).clamp(160.0, 380.0);
+                ui.set_max_width(max_width);
                 for toast in &self.toasts {
                     let (color, _) = tone_style(&p, toast.tone);
                     egui::Frame::default()
@@ -562,7 +638,7 @@ impl PhonemicApp {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(420.0)
+            .default_width((ctx.screen_rect().width() - 48.0).clamp(260.0, 420.0))
             .frame(
                 egui::Frame::default()
                     .fill(p.panel)
@@ -611,6 +687,20 @@ impl PhonemicApp {
                 self.toast(Tone::Info, format!("Removing {name} from trusted devices"));
             }
             PendingAction::StopReceiver => self.stop_receiver(),
+            PendingAction::StopOtherReceiver(pid) => {
+                self.set_busy(format!("Stopping receiver PID {pid}"));
+                let events = self.events.clone();
+                std::thread::Builder::new()
+                    .name("phonemic-stop-other".into())
+                    .spawn(move || {
+                        let result = stop_process(pid);
+                        events.emit(AppEvent::Action {
+                            name: "Stop receiver",
+                            result,
+                        });
+                    })
+                    .ok();
+            }
         }
     }
 
@@ -625,7 +715,7 @@ impl PhonemicApp {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(430.0)
+            .default_width((ctx.screen_rect().width() - 48.0).clamp(260.0, 430.0))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
@@ -683,13 +773,11 @@ impl PhonemicApp {
                     .inner_margin(Margin::symmetric(18, 8)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui_kit::ghost_button(ui, &p, "Dismiss").clicked() {
+                        self.dismiss_startup_error();
+                    }
                     ui.label(RichText::new(message).size(12.0).color(p.danger));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui_kit::ghost_button(ui, &p, "Dismiss").clicked() {
-                            self.dismiss_startup_error();
-                        }
-                    });
                 });
             });
     }
@@ -707,9 +795,16 @@ impl eframe::App for PhonemicApp {
         // The status poll is 2 s; repaint a little faster so the meter stays smooth.
         ctx.request_repaint_after(Duration::from_millis(250));
 
+        // Below this width the fixed sidebar leaves too little room for the pages.
+        let compact = ctx.screen_rect().width() < 880.0;
+
         self.draw_startup_warning(ctx);
         self.header(ctx);
-        self.sidebar(ctx);
+        if compact {
+            self.nav_strip(ctx);
+        } else {
+            self.sidebar(ctx);
+        }
 
         let p = self.palette.clone();
         egui::CentralPanel::default()
@@ -720,9 +815,13 @@ impl eframe::App for PhonemicApp {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(("page-scroll", self.page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(980.0);
+                        // Cap the reading width on large screens without ever making
+                        // the content wider than the window.
+                        let width = ui.available_width().min(980.0);
+                        ui.set_max_width(width);
                         match self.page {
                             NavPage::Overview => screens::overview(self, ui),
                             NavPage::Audio => screens::audio::audio(self, ui),
@@ -806,6 +905,39 @@ fn tone_style(p: &Palette, tone: Tone) -> (Color32, &'static str) {
         Tone::Success => (p.ok, "Success"),
         Tone::Warning => (p.warn, "Warning"),
         Tone::Error => (p.danger, "Error"),
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Stop a receiver process by PID. This is a separate process that the control
+/// socket cannot reach, so a normal process signal is the only option.
+fn stop_process(pid: u32) -> Result<String, String> {
+    #[cfg(unix)]
+    let status = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status();
+    #[cfg(windows)]
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID".to_string(), pid.to_string(), "/F".to_string()])
+        .status();
+
+    match status {
+        Ok(status) if status.success() => Ok(format!("Receiver PID {pid} stopped")),
+        Ok(_) => Err(format!(
+            "could not stop PID {pid}; it may have stopped already"
+        )),
+        Err(err) => Err(format!("cannot stop PID {pid}: {err}")),
     }
 }
 

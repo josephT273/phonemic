@@ -16,14 +16,16 @@ macro_rules! two_columns {
     ($ui:ident, $left:block, $right:block) => {{
         if $ui.available_width() > 700.0 {
             $ui.columns(2, |columns| {
-                {
-                    let $ui = &mut columns[0];
+                // egui justifies text inside columns by default, which stretches
+                // wrapped values. Keep the normal left-aligned wrapping instead.
+                columns[0].with_layout(eframe::egui::Layout::top_down(eframe::egui::Align::LEFT), |ui| {
+                    let $ui = ui;
                     $left
-                }
-                {
-                    let $ui = &mut columns[1];
+                });
+                columns[1].with_layout(eframe::egui::Layout::top_down(eframe::egui::Align::LEFT), |ui| {
+                    let $ui = ui;
                     $right
-                }
+                });
             });
         } else {
             $left
@@ -81,16 +83,45 @@ pub fn badge(ui: &mut Ui, _palette: &Palette, text: &str, color: Color32) {
 }
 
 pub fn kv(ui: &mut Ui, palette: &Palette, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(12.5).color(palette.text_muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .size(12.5)
-                    .monospace()
-                    .color(palette.text),
+    let width = ui.available_width();
+    if width < 300.0 {
+        // Too narrow for two columns: stack the pair and let the value wrap.
+        ui.vertical(|ui| {
+            ui.label(RichText::new(key).size(11.5).color(palette.text_muted));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(value)
+                        .size(12.0)
+                        .monospace()
+                        .color(palette.text),
+                )
+                .wrap(),
             );
         });
+        return;
+    }
+
+    ui.horizontal_top(|ui| {
+        let key_width = (width * 0.38).clamp(80.0, 190.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(key_width, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(key).size(12.0).color(palette.text_muted))
+                        .wrap(),
+                );
+            },
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(value)
+                    .size(12.0)
+                    .monospace()
+                    .color(palette.text),
+            )
+            .wrap(),
+        );
     });
 }
 
@@ -158,35 +189,57 @@ pub fn empty_state(ui: &mut Ui, palette: &Palette, title: &str, body: &str) {
     ui.add_space(10.0);
 }
 
+const BUTTON_HEIGHT: f32 = 34.0;
+
 pub fn primary_button(ui: &mut Ui, palette: &Palette, text: &str) -> Response {
     ui.add(
-        egui::Button::new(RichText::new(text).size(13.5).color(palette.on_accent))
-            .fill(palette.accent)
-            .corner_radius(8)
-            .min_size(Vec2::new(0.0, 32.0)),
+        egui::Button::new(
+            RichText::new(text)
+                .size(13.5)
+                .strong()
+                .color(palette.on_accent),
+        )
+        .fill(palette.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(9)
+        .min_size(Vec2::new(0.0, BUTTON_HEIGHT)),
     )
 }
 
+/// Secondary action: a quiet filled button with a hairline border.
 pub fn ghost_button(ui: &mut Ui, palette: &Palette, text: &str) -> Response {
     ui.add(
         egui::Button::new(RichText::new(text).size(13.5).color(palette.text))
-            .fill(Color32::TRANSPARENT)
+            .fill(palette.panel_alt)
             .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(8)
-            .min_size(Vec2::new(0.0, 32.0)),
+            .corner_radius(9)
+            .min_size(Vec2::new(0.0, BUTTON_HEIGHT)),
     )
 }
 
 pub fn danger_button(ui: &mut Ui, palette: &Palette, text: &str) -> Response {
     ui.add(
-        egui::Button::new(RichText::new(text).size(13.0).color(palette.danger))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.6)))
-            .corner_radius(8),
+        egui::Button::new(
+            RichText::new(text)
+                .size(13.0)
+                .strong()
+                .color(palette.danger),
+        )
+        .fill(palette.danger.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, palette.danger.gamma_multiply(0.55)))
+        .corner_radius(9)
+        .min_size(Vec2::new(0.0, BUTTON_HEIGHT)),
     )
 }
 
 /// Label + help text on the left, control on the right.
+fn field_text(ui: &mut Ui, palette: &Palette, label: &str, help: &str) {
+    ui.add(egui::Label::new(RichText::new(label).size(13.0).color(palette.text)).wrap());
+    if !help.is_empty() {
+        ui.add(egui::Label::new(RichText::new(help).size(11.5).color(palette.text_faint)).wrap());
+    }
+}
+
 pub fn field_row(
     ui: &mut Ui,
     palette: &Palette,
@@ -194,13 +247,24 @@ pub fn field_row(
     help: &str,
     add: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
+    let width = ui.available_width();
+    if width < 420.0 {
+        // Stack the control under its label when there is no room beside it.
         ui.vertical(|ui| {
-            ui.label(RichText::new(label).size(13.0).color(palette.text));
-            if !help.is_empty() {
-                ui.label(RichText::new(help).size(11.5).color(palette.text_faint));
-            }
+            field_text(ui, palette, label, help);
+            ui.add_space(2.0);
+            add(ui);
         });
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        let text_width = (width - 230.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_width, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| field_text(ui, palette, label, help),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             add(ui);
         });
@@ -214,14 +278,32 @@ pub fn toggle_row(
     help: &str,
     value: &mut bool,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
+    let width = ui.available_width();
+    if width < 300.0 {
+        let mut changed = false;
         ui.vertical(|ui| {
-            ui.label(RichText::new(label).size(13.0).color(palette.text));
+            changed = ui
+                .add(egui::Checkbox::new(value, label))
+                .on_hover_text(if *value { "On" } else { "Off" })
+                .changed();
             if !help.is_empty() {
-                ui.label(RichText::new(help).size(11.5).color(palette.text_faint));
+                ui.add(
+                    egui::Label::new(RichText::new(help).size(11.5).color(palette.text_faint))
+                        .wrap(),
+                );
             }
         });
+        return changed;
+    }
+
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let text_width = (width - 48.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_width, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| field_text(ui, palette, label, help),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = ui
                 .add(egui::Checkbox::new(value, ""))

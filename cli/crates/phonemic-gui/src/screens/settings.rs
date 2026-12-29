@@ -69,7 +69,8 @@ pub fn settings(app: &mut PhonemicApp, ui: &mut Ui) {
             });
 
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if ui_kit::primary_button(ui, &p, "Save").clicked() {
                     if app.config.validation_error().is_some() {
                         app.toast(Tone::Error, "Fix the highlighted values before saving.");
