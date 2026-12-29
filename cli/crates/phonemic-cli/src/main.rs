@@ -55,7 +55,7 @@ enum Commands {
         #[arg(long)]
         foreground: bool,
         /// Accept pairing requests from new Android devices
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = true)]
         allow_pairing: bool,
     },
     /// Stop the running PhoneMic background receiver daemon
@@ -115,7 +115,7 @@ enum Commands {
     /// Internal entry point for background daemon execution
     #[command(hide = true)]
     RunDaemon {
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = true)]
         allow_pairing: bool,
     },
 }

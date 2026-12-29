@@ -408,19 +408,20 @@ impl TrustStore {
         let path = path.as_ref().to_path_buf();
         if path.exists() {
             let raw = fs::read_to_string(&path)?;
-            let data: TrustStoreData = serde_json::from_str(&raw)?;
-            Ok(Self { path, data })
-        } else {
-            let id = IdentityKeyPair::generate();
-            let data = TrustStoreData {
-                receiver_id: Some(Uuid::new_v4()),
-                receiver_secret_hex: Some(hex::encode(id.secret_bytes())),
-                paired_devices: HashMap::new(),
-            };
-            let store = Self { path, data };
-            store.save()?;
-            Ok(store)
+            if !raw.trim().is_empty() {
+                let data: TrustStoreData = serde_json::from_str(&raw)?;
+                return Ok(Self { path, data });
+            }
         }
+        let id = IdentityKeyPair::generate();
+        let data = TrustStoreData {
+            receiver_id: Some(Uuid::new_v4()),
+            receiver_secret_hex: Some(hex::encode(id.secret_bytes())),
+            paired_devices: HashMap::new(),
+        };
+        let store = Self { path, data };
+        store.save()?;
+        Ok(store)
     }
 
     pub fn save(&self) -> Result<(), SecurityError> {
