@@ -32,108 +32,116 @@ data class PhoneMicSemanticColors(
   val monoReadout: Color,
 )
 
-private val DarkSemanticColors =
-  PhoneMicSemanticColors(
-    liveSignal = Color(0xFF10B981),
-    liveSignalContainer = Color(0xFF0C2E24),
-    linkActive = Color(0xFF38BDF8),
-    linkActiveContainer = Color(0xFF0E293B),
-    warningAmber = Color(0xFFF59E0B),
-    warningContainer = Color(0xFF33240B),
-    clipRed = Color(0xFFEF4444),
-    meterTrack = Color(0xFF212936),
-    hairlineBorder = Color(0xFF2B3544),
-    monoReadout = Color(0xFFD1D9E6),
-  )
-
 private val LightSemanticColors =
   PhoneMicSemanticColors(
-    liveSignal = Color(0xFF059669),
-    liveSignalContainer = Color(0xFFD1FAE5),
-    linkActive = Color(0xFF0284C7),
-    linkActiveContainer = Color(0xFFE0F2FE),
-    warningAmber = Color(0xFFD97706),
-    warningContainer = Color(0xFFFEF3C7),
-    clipRed = Color(0xFFDC2626),
-    meterTrack = Color(0xFFE2E8F0),
-    hairlineBorder = Color(0xFFD0D8E2),
-    monoReadout = Color(0xFF1E293B),
+    liveSignal = Color(0xFF006C4B),
+    liveSignalContainer = Color(0xFFCDE9DB),
+    linkActive = Color(0xFF004534),
+    linkActiveContainer = Color(0xFFCDE9DB),
+    warningAmber = Color(0xFF9B4500),
+    warningContainer = Color(0xFFFFDBCA),
+    clipRed = Color(0xFFBA1A1A),
+    meterTrack = Color(0xFFE7E2D9),
+    hairlineBorder = Color(0xFFDBE5DE),
+    monoReadout = Color(0xFF1D1C16),
   )
 
-val LocalPhoneMicColors = staticCompositionLocalOf { DarkSemanticColors }
-
-private val DarkStudioColorScheme =
-  darkColorScheme(
-    primary = Color(0xFF10B981),
-    onPrimary = Color(0xFF032117),
-    primaryContainer = Color(0xFF0C2E24),
-    onPrimaryContainer = Color(0xFFA7F3D0),
-    secondary = Color(0xFF38BDF8),
-    onSecondary = Color(0xFF082436),
-    secondaryContainer = Color(0xFF0E293B),
-    onSecondaryContainer = Color(0xFFBAE6FD),
-    tertiary = Color(0xFFF59E0B),
-    onTertiary = Color(0xFF291800),
-    tertiaryContainer = Color(0xFF33240B),
-    onTertiaryContainer = Color(0xFFFDE68A),
-    background = Color(0xFF0D1117),
-    onBackground = Color(0xFFF0F4F8),
-    surface = Color(0xFF151B23),
-    onSurface = Color(0xFFF0F4F8),
-    surfaceVariant = Color(0xFF1D2530),
-    onSurfaceVariant = Color(0xFF9AA5B5),
-    surfaceContainerLowest = Color(0xFF0A0D12),
-    surfaceContainerLow = Color(0xFF12171E),
-    surfaceContainer = Color(0xFF181F29),
-    surfaceContainerHigh = Color(0xFF202936),
-    surfaceContainerHighest = Color(0xFF283342),
-    outline = Color(0xFF364254),
-    outlineVariant = Color(0xFF273140),
-    error = Color(0xFFEF4444),
-    onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFF3B1518),
-    onErrorContainer = Color(0xFFFECACA),
+private val DarkSemanticColors =
+  PhoneMicSemanticColors(
+    liveSignal = Color(0xFF6DDBAA),
+    liveSignalContainer = Color(0xFF005137),
+    linkActive = Color(0xFF93D4BA),
+    linkActiveContainer = Color(0xFF1B5E4A),
+    warningAmber = Color(0xFFFFB68E),
+    warningContainer = Color(0xFF763300),
+    clipRed = Color(0xFFFFB4AB),
+    meterTrack = Color(0xFF36352F),
+    hairlineBorder = Color(0xFF404944),
+    monoReadout = Color(0xFFE7E2D9),
   )
 
-private val LightStudioColorScheme =
+val LocalPhoneMicColors = staticCompositionLocalOf { LightSemanticColors }
+
+private val LightPhonemicColorScheme =
   lightColorScheme(
-    primary = Color(0xFF059669),
+    primary = Color(0xFF004534),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD1FAE5),
-    onPrimaryContainer = Color(0xFF064E3B),
-    secondary = Color(0xFF0284C7),
+    primaryContainer = Color(0xFF1B5E4A),
+    onPrimaryContainer = Color(0xFF94D5BC),
+    secondary = Color(0xFF4B6459),
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFE0F2FE),
-    onSecondaryContainer = Color(0xFF0C4A6E),
-    tertiary = Color(0xFFD97706),
+    secondaryContainer = Color(0xFFCDE9DB),
+    onSecondaryContainer = Color(0xFF516A5F),
+    tertiary = Color(0xFF194150),
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFFEF3C7),
-    onTertiaryContainer = Color(0xFF78350F),
-    background = Color(0xFFF5F7FA),
-    onBackground = Color(0xFF0F172A),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF0F172A),
-    surfaceVariant = Color(0xFFEAEFF5),
-    onSurfaceVariant = Color(0xFF475569),
+    tertiaryContainer = Color(0xFF335868),
+    onTertiaryContainer = Color(0xFFA7CDE0),
+    background = Color(0xFFFEF9F0),
+    onBackground = Color(0xFF1D1C16),
+    surface = Color(0xFFFEF9F0),
+    onSurface = Color(0xFF1D1C16),
+    surfaceVariant = Color(0xFFDBE5DE),
+    onSurfaceVariant = Color(0xFF404944),
     surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFF8FAFC),
-    surfaceContainer = Color(0xFFF1F5F9),
-    surfaceContainerHigh = Color(0xFFE7EDF4),
-    surfaceContainerHighest = Color(0xFFDDE5EF),
-    outline = Color(0xFFCBD5E1),
-    outlineVariant = Color(0xFFE2E8F0),
-    error = Color(0xFFDC2626),
+    surfaceContainerLow = Color(0xFFF8F3EA),
+    surfaceContainer = Color(0xFFF2EDE5),
+    surfaceContainerHigh = Color(0xFFEDE8DF),
+    surfaceContainerHighest = Color(0xFFE7E2D9),
+    outline = Color(0xFF707974),
+    outlineVariant = Color(0xFFBFC9C3),
+    error = Color(0xFFBA1A1A),
     onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFEE2E2),
-    onErrorContainer = Color(0xFF7F1D1D),
+    errorContainer = Color(0xFFFFDAD5),
+    onErrorContainer = Color(0xFF930009),
+    inverseSurface = Color(0xFF32302B),
+    inverseOnSurface = Color(0xFFF5F0E7),
+    inversePrimary = Color(0xFF93D4BA),
+    scrim = Color(0xFF000000),
+  )
+
+private val DarkPhonemicColorScheme =
+  darkColorScheme(
+    primary = Color(0xFF93D4BA),
+    onPrimary = Color(0xFF003829),
+    primaryContainer = Color(0xFF1B5E4A),
+    onPrimaryContainer = Color(0xFF94D5BC),
+    secondary = Color(0xFFB1CDBF),
+    onSecondary = Color(0xFF1D352C),
+    secondaryContainer = Color(0xFF334C42),
+    onSecondaryContainer = Color(0xFFA0BBAE),
+    tertiary = Color(0xFFA6CCDF),
+    onTertiary = Color(0xFF093543),
+    tertiaryContainer = Color(0xFF335868),
+    onTertiaryContainer = Color(0xFFA7CDE0),
+    background = Color(0xFF15130F),
+    onBackground = Color(0xFFE7E2D9),
+    surface = Color(0xFF15130F),
+    onSurface = Color(0xFFE7E2D9),
+    surfaceVariant = Color(0xFF404944),
+    onSurfaceVariant = Color(0xFFBFC9C3),
+    surfaceContainerLowest = Color(0xFF0F0E0A),
+    surfaceContainerLow = Color(0xFF1D1C16),
+    surfaceContainer = Color(0xFF21201A),
+    surfaceContainerHigh = Color(0xFF2C2A24),
+    surfaceContainerHighest = Color(0xFF36352F),
+    outline = Color(0xFF89938D),
+    outlineVariant = Color(0xFF404944),
+    error = Color(0xFFFFB4AB),
+    onError = Color(0xFF690004),
+    errorContainer = Color(0xFF930009),
+    onErrorContainer = Color(0xFFFFDAD5),
+    inverseSurface = Color(0xFFE7E2D9),
+    inverseOnSurface = Color(0xFF32302B),
+    inversePrimary = Color(0xFF286955),
+    scrim = Color(0xFF000000),
   )
 
 val PhoneMicShapes =
   Shapes(
     extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(18.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
     extraLarge = RoundedCornerShape(24.dp),
   )
 
@@ -142,25 +150,40 @@ fun buildPhoneMicTypography(
   bodyFont: FontFamily = FontFamily.SansSerif,
 ): Typography =
   Typography(
+    displayLarge =
+      TextStyle(
+        fontFamily = displayFont,
+        fontWeight = FontWeight.Bold,
+        fontSize = 34.sp,
+        lineHeight = 40.sp,
+        letterSpacing = (-0.4).sp,
+      ),
     headlineLarge =
       TextStyle(
         fontFamily = displayFont,
+        fontWeight = FontWeight.Bold,
+        fontSize = 30.sp,
+        lineHeight = 36.sp,
+        letterSpacing = (-0.3).sp,
+      ),
+    headlineMedium =
+      TextStyle(
+        fontFamily = displayFont,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 28.sp,
-        lineHeight = 34.sp,
-        letterSpacing = (-0.5).sp,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
       ),
     headlineSmall =
       TextStyle(
         fontFamily = displayFont,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = (-0.25).sp,
+        fontSize = 21.sp,
+        lineHeight = 27.sp,
+        letterSpacing = (-0.2).sp,
       ),
     titleLarge =
       TextStyle(
-        fontFamily = displayFont,
+        fontFamily = bodyFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 18.sp,
         lineHeight = 24.sp,
@@ -169,45 +192,50 @@ fun buildPhoneMicTypography(
       TextStyle(
         fontFamily = bodyFont,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
-        lineHeight = 20.sp,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
       ),
     bodyLarge =
       TextStyle(
         fontFamily = bodyFont,
         fontWeight = FontWeight.Normal,
-        fontSize = 15.sp,
-        lineHeight = 22.sp,
+        fontSize = 16.sp,
+        lineHeight = 24.sp,
       ),
     bodyMedium =
       TextStyle(
         fontFamily = bodyFont,
         fontWeight = FontWeight.Normal,
-        fontSize = 13.sp,
-        lineHeight = 19.sp,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+      ),
+    bodySmall =
+      TextStyle(
+        fontFamily = bodyFont,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
       ),
     labelLarge =
       TextStyle(
         fontFamily = bodyFont,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
       ),
     labelMedium =
       TextStyle(
         fontFamily = bodyFont,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.6.sp,
       ),
     labelSmall =
       TextStyle(
         fontFamily = bodyFont,
         fontWeight = FontWeight.Medium,
-        fontSize = 10.sp,
+        fontSize = 11.sp,
         lineHeight = 14.sp,
-        letterSpacing = 0.8.sp,
       ),
   )
 
@@ -221,7 +249,7 @@ fun PhoneMicTheme(
   monoFontFamily: FontFamily = FontFamily.Monospace,
   content: @Composable () -> Unit,
 ) {
-  val colorScheme = if (darkTheme) DarkStudioColorScheme else LightStudioColorScheme
+  val colorScheme = if (darkTheme) DarkPhonemicColorScheme else LightPhonemicColorScheme
   val semanticColors = if (darkTheme) DarkSemanticColors else LightSemanticColors
   val typography = buildPhoneMicTypography(displayFontFamily, bodyFontFamily)
 

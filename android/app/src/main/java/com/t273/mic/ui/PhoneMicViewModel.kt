@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.PhoneMicApplication
 import com.t273.mic.core.model.AudioCodec
 import com.t273.mic.core.model.AudioLevelMetrics
+import com.t273.mic.core.model.AudioQualityPreset
 import com.t273.mic.core.model.AudioSourceMode
 import com.t273.mic.core.model.ConnectionState
 import com.t273.mic.core.model.DiagnosticLogEntry
@@ -21,6 +22,7 @@ import com.t273.mic.core.model.TransportSelectionMode
 import com.t273.mic.core.model.TransportType
 import com.t273.mic.service.PhoneMicForegroundService
 import com.t273.mic.settings.PhoneMicSettings
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -73,6 +75,8 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
   private val container = (application as PhoneMicApplication).container
   private val _isScanning = MutableStateFlow(false)
   private val _statusBanner = MutableStateFlow<String?>(null)
+  private var connectJob: Job? = null
+  private var scanJob: Job? = null
 
   val uiState: StateFlow<PhoneMicUiState> =
     combine(
@@ -110,55 +114,91 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
       )
 
   fun toggleStreaming() {
-    val isLive = uiState.value.micStreamState != MicStreamState.IDLE
-    if (isLive) {
-      PhoneMicForegroundService.stop(getApplication())
-      viewModelScope.launch { container.stopMicrophoneCapture() }
-    } else {
-      PhoneMicForegroundService.start(getApplication())
+    when (uiState.value.micStreamState) {
+      MicStreamState.STARTING,
+      MicStreamState.STREAMING,
+      MicStreamState.PAUSED_AUDIO_FOCUS -> PhoneMicForegroundService.stop(getApplication())
+      MicStreamState.STOPPING -> Unit
+      MicStreamState.IDLE,
+      MicStreamState.ERROR -> PhoneMicForegroundService.start(getApplication())
     }
   }
 
   fun toggleMute() {
-    viewModelScope.launch {
-      val currentMuted = uiState.value.settings.audioConfig.muted
-      container.setMuted(!currentMuted)
-    }
+    viewModelScope.launch { container.toggleMuted() }
   }
 
   fun startDiscoveryScan() {
-    viewModelScope.launch {
-      _isScanning.value = true
-      container.connectionManager.refreshCapabilities()
-      container.connectionManager.startDiscovery()
-      _isScanning.value = false
-    }
+    if (_isScanning.value) return
+    scanJob?.cancel()
+    scanJob =
+      viewModelScope.launch {
+        _isScanning.value = true
+        try {
+          container.connectionManager.refreshCapabilities()
+          container.connectionManager.startDiscovery()
+        } catch (e: Exception) {
+          _statusBanner.value = "Could not scan for computers: ${e.message ?: "unknown error"}"
+        } finally {
+          _isScanning.value = false
+        }
+      }
   }
 
   fun connectToEndpoint(endpoint: ReceiverEndpoint) {
-    viewModelScope.launch {
-      container.settingsRepository.setSelectedReceiverId(endpoint.id)
-      container.connectionManager.connect(endpoint)
-    }
+    // A newer selection wins; the connection manager invalidates stale handshakes.
+    connectJob?.cancel()
+    connectJob =
+      viewModelScope.launch {
+        container.settingsRepository.setSelectedReceiverId(endpoint.id)
+        val ok = container.connectionManager.connect(endpoint)
+        if (!ok) reportConnectionError()
+      }
   }
 
   fun connectManualWifi(host: String, portText: String, friendlyName: String) {
-    val port = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: ReceiverEndpoint.DEFAULT_PORT
-    if (host.isBlank()) {
+    val trimmedHost = host.trim()
+    if (trimmedHost.isBlank()) {
       _statusBanner.value = "Enter a valid local IP address or hostname."
       return
     }
-    viewModelScope.launch {
-      val ok = container.connectionManager.connectManualWifi(host, port, friendlyName)
-      if (!ok && container.connectionManager.connectionState.value is ConnectionState.Error) {
-        _statusBanner.value =
-          (container.connectionManager.connectionState.value as ConnectionState.Error).message
+    val port = portText.trim().toIntOrNull()
+    if (port == null || port !in 1..65535) {
+      _statusBanner.value = "Enter a port between 1 and 65535."
+      return
+    }
+    connectJob?.cancel()
+    connectJob =
+      viewModelScope.launch {
+        val ok = container.connectionManager.connectManualWifi(trimmedHost, port, friendlyName)
+        if (!ok) reportConnectionError()
       }
+  }
+
+  fun retryConnection() {
+    val target =
+      when (val current = uiState.value.connectionState) {
+        is ConnectionState.Error -> current.receiver
+        is ConnectionState.Reconnecting -> current.receiver
+        else -> null
+      } ?: uiState.value.pairedReceivers.firstOrNull()?.toEndpoint()
+    if (target != null) {
+      connectToEndpoint(target)
+    } else {
+      startDiscoveryScan()
     }
   }
 
   fun disconnectReceiver() {
+    connectJob?.cancel()
     viewModelScope.launch { container.connectionManager.disconnect() }
+  }
+
+  private fun reportConnectionError() {
+    val state = container.connectionManager.connectionState.value
+    if (state is ConnectionState.Error) {
+      _statusBanner.value = state.message
+    }
   }
 
   fun confirmPairing() {
@@ -180,36 +220,63 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun updateInputGain(gainDb: Float) {
-    viewModelScope.launch {
-      container.settingsRepository.updateAudioConfig { it.copy(inputGainDb = gainDb) }
-      container.audioEngine.updateConfig(container.settingsRepository.settings.value.audioConfig)
-    }
+    viewModelScope.launch { container.updateAudioConfig { it.copy(inputGainDb = gainDb) } }
   }
 
   fun updateNoiseSuppression(enabled: Boolean) {
     viewModelScope.launch {
-      container.settingsRepository.updateAudioConfig {
-        it.copy(noiseSuppressionEnabled = enabled)
-      }
-      container.audioEngine.updateConfig(container.settingsRepository.settings.value.audioConfig)
+      container.updateAudioConfig { it.copy(noiseSuppressionEnabled = enabled) }
     }
   }
 
   fun updateEchoCancellation(enabled: Boolean) {
     viewModelScope.launch {
-      container.settingsRepository.updateAudioConfig {
-        it.copy(echoCancellationEnabled = enabled)
-      }
-      container.audioEngine.updateConfig(container.settingsRepository.settings.value.audioConfig)
+      container.updateAudioConfig { it.copy(echoCancellationEnabled = enabled) }
     }
   }
 
   fun updateAutomaticGainControl(enabled: Boolean) {
     viewModelScope.launch {
-      container.settingsRepository.updateAudioConfig {
-        it.copy(automaticGainControlEnabled = enabled)
+      container.updateAudioConfig { it.copy(automaticGainControlEnabled = enabled) }
+    }
+  }
+
+  fun applyQualityPreset(preset: AudioQualityPreset) {
+    viewModelScope.launch {
+      container.updateAudioConfig { config ->
+        when (preset) {
+          AudioQualityPreset.CLEAR_VOICE ->
+            config.copy(
+              sampleRate = SampleRate.HZ_48000,
+              preferredCodec = AudioCodec.OPUS,
+              opusBitrate = OpusBitrate.KBPS_64,
+              frameDurationMs = FrameDurationMs.MS_20,
+              noiseSuppressionEnabled = true,
+              echoCancellationEnabled = false,
+              automaticGainControlEnabled = true,
+            )
+          AudioQualityPreset.STUDIO ->
+            config.copy(
+              sampleRate = SampleRate.HZ_48000,
+              preferredCodec = AudioCodec.OPUS,
+              opusBitrate = OpusBitrate.KBPS_96,
+              frameDurationMs = FrameDurationMs.MS_20,
+              noiseSuppressionEnabled = false,
+              echoCancellationEnabled = false,
+              automaticGainControlEnabled = false,
+            )
+          AudioQualityPreset.BATTERY_SAVER ->
+            config.copy(
+              sampleRate = SampleRate.HZ_24000,
+              preferredCodec = AudioCodec.OPUS,
+              opusBitrate = OpusBitrate.KBPS_24,
+              frameDurationMs = FrameDurationMs.MS_20,
+              noiseSuppressionEnabled = true,
+              echoCancellationEnabled = false,
+              automaticGainControlEnabled = true,
+            )
+        }
       }
-      container.audioEngine.updateConfig(container.settingsRepository.settings.value.audioConfig)
     }
   }
 
@@ -236,14 +303,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
   private fun reconfigureAndRestartCaptureIfLive(
     transform: (com.t273.mic.core.model.AudioConfig) -> com.t273.mic.core.model.AudioConfig
   ) {
-    viewModelScope.launch {
-      container.settingsRepository.updateAudioConfig(transform)
-      val newConfig = container.settingsRepository.settings.value.audioConfig
-      container.connectionManager.notifyAudioReconfigured(newConfig)
-      if (uiState.value.micStreamState == MicStreamState.STREAMING) {
-        container.audioEngine.start(newConfig)
-      }
-    }
+    viewModelScope.launch { container.updateAudioConfig(transform) }
   }
 
   fun setTransportSelectionMode(mode: TransportSelectionMode) {
@@ -310,6 +370,19 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
 
   fun clearDiagnosticLogs() {
     container.diagnostics.clearLogs()
+  }
+
+  fun clearPairedReceivers() {
+    viewModelScope.launch {
+      container.clearPairedReceivers()
+      _statusBanner.value = "All paired computers were removed."
+    }
+  }
+
+  fun setThemeMode(mode: com.t273.mic.settings.AppThemeMode) {
+    viewModelScope.launch {
+      container.settingsRepository.updateTransportSettings { it.copy(themeMode = mode) }
+    }
   }
 
   fun exportDiagnosticReport(): String = container.diagnostics.exportReport()

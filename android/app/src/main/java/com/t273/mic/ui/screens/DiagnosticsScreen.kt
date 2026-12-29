@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material3.Icon
@@ -51,6 +52,7 @@ fun DiagnosticsScreen(
   onExportReport: () -> String,
   snackbarHostState: SnackbarHostState,
   modifier: Modifier = Modifier,
+  onBack: (() -> Unit)? = null,
 ) {
   val t = state.telemetry
   val semantic = LocalPhoneMicColors.current
@@ -79,6 +81,17 @@ fun DiagnosticsScreen(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        if (onBack != null) {
+          IconButton(
+            onClick = onBack,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("diagnostics_back_button"),
+          ) {
+            Icon(
+              imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+              contentDescription = "Back",
+            )
+          }
+        }
         Column(modifier = Modifier.weight(1f)) {
           Text("Diagnostics", style = MaterialTheme.typography.headlineSmall)
           Text(

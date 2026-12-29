@@ -67,7 +67,11 @@ fun HomeScreen(
 ) {
   val semantic = LocalPhoneMicColors.current
   val mono = LocalMonoFontFamily.current
-  val isStreaming = state.micStreamState != MicStreamState.IDLE
+  // ERROR and STOPPING are not live states. Only capture states that own the microphone.
+  val isStreaming =
+    state.micStreamState == MicStreamState.STREAMING ||
+      state.micStreamState == MicStreamState.STARTING ||
+      state.micStreamState == MicStreamState.PAUSED_AUDIO_FOCUS
   val isMuted = state.settings.audioConfig.muted
   val conn = state.connectionState
 

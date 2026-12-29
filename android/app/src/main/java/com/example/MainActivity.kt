@@ -7,7 +7,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import com.t273.mic.designsystem.theme.PhoneMicTheme
 import com.t273.mic.ui.PhoneMicApp
 
 class MainActivity : ComponentActivity() {
@@ -20,13 +19,11 @@ class MainActivity : ComponentActivity() {
     val monoFont = FontFamily(Font(R.font.jetbrains_mono, FontWeight.Medium))
 
     setContent {
-      PhoneMicTheme(
+      PhoneMicApp(
         displayFontFamily = displayFont,
         bodyFontFamily = bodyFont,
         monoFontFamily = monoFont,
-      ) {
-        PhoneMicApp()
-      }
+      )
     }
   }
 }

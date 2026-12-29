@@ -6,13 +6,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasScrollAction
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.t273.mic.service.PhoneMicForegroundService
@@ -68,32 +65,37 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `navigation across all five studio tabs works cleanly`() {
+  fun `navigation across all three main tabs works cleanly`() {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("stream_toggle_button").assertIsDisplayed()
     composeTestRule.onNodeWithTag("mute_button").assertIsDisplayed()
 
-    composeTestRule.onNodeWithTag("nav_devices").performClick()
+    composeTestRule.onNodeWithTag("nav_computers").performClick()
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithText("Device Discovery").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Manual IP connection").performClick()
+    composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("manual_ip_input").performTextInput("192.168.1.99")
     composeTestRule.onNodeWithTag("manual_connect_button").assertIsDisplayed()
 
-    composeTestRule.onNodeWithTag("nav_studio").performClick()
+    composeTestRule.onNodeWithTag("nav_settings").performClick()
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithText("MICROPHONE STUDIO").assertIsDisplayed()
-    composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("switch_noise_suppression"))
-    composeTestRule.onNodeWithTag("switch_noise_suppression").performClick()
+    composeTestRule.onNodeWithText("Microphone & sound").assertIsDisplayed()
 
-    composeTestRule.onNodeWithTag("nav_transport").performClick()
+    composeTestRule.onNodeWithTag("nav_microphone").performClick()
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithText("Transport Settings").assertIsDisplayed()
-    composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("mode_manual_chip"))
-    composeTestRule.onNodeWithTag("mode_manual_chip").performClick()
+    composeTestRule.onNodeWithTag("stream_toggle_button").assertIsDisplayed()
+  }
 
-    composeTestRule.onNodeWithTag("nav_diagnostics").performClick()
+  @Test
+  fun `microphone settings screen exposes presets and voice clarity`() {
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithText("Diagnostics").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("copy_diagnostics_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("nav_settings").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("Microphone & sound").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithText("Microphone settings").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Input volume").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Voice clarity").assertIsDisplayed()
   }
 }
