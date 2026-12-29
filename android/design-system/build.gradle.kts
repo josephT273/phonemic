@@ -5,7 +5,7 @@ plugins {
 
 android {
   namespace = "com.t273.mic.designsystem"
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+  compileSdk { version = release(36) }
 
   defaultConfig {
     minSdk = 26
